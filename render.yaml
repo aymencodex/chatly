@@ -1,0 +1,16 @@
+# نشر سحابي مجاني على Render (Docker) مع قاعدة بيانات Neon.
+# ملاحظة: Render Free ينام بعد 15 دقيقة خمول؛ ملف .github/workflows/keepalive.yml يبقيه مستيقظاً.
+services:
+  - type: web
+    name: chatly
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - { key: NODE_ENV, value: production }
+      - { key: TRUST_PROXY, value: "1" }
+      - { key: DATABASE_URL, sync: false }
+      - { key: BREVO_API_KEY, sync: false }
+      - { key: MAIL_FROM, sync: false }
+      - { key: BREVO_SENDER_NAME, value: Chatly }
+      - { key: GEMINI_API_KEY, sync: false }

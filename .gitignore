@@ -1,0 +1,14 @@
+node_modules
+dist
+.env
+.data
+uploads
+*.dump
+*.log
+
+# بناء تطبيقات سطح المكتب والهاتف (الملفات النهائية تُنسخ إلى apps/api/public/downloads)
+desktop/node_modules
+android/build
+android/.gradle
+android/keystore.properties
+*.keystore

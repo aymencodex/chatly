@@ -1,0 +1,14 @@
+node_modules
+**/node_modules
+**/dist
+**/uploads
+.env
+.git
+.data
+*.dump
+*.zip
+*.log
+
+# مصادر تطبيقات سطح المكتب والهاتف (الملفات الجاهزة موجودة في apps/api/public/downloads)
+desktop
+android

@@ -1,0 +1,113 @@
+import { Controller, Get, HttpCode, HttpException, Inject, Param, Post, Req, Res } from '@nestjs/common';
+import { randomUUID } from 'crypto';
+import type { Request, Response } from 'express';
+import { AuthController, Db, DB } from './auth';
+
+export const removeFile = async (db: Db, id?: string | null) => {
+  if (id) await db.query('DELETE FROM files WHERE id = $1', [id]);
+};
+
+const bad = (msg: string, status = 415) => {
+  throw new HttpException(msg, status);
+};
+
+// يفحص النوع في الخادم ولا يثق بما يقوله المتصفح
+export async function saveMedia(db: Db, owner: string, req: Request, kind: string, name = '') {
+  const parts: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 10 * 1024 * 1024) bad('الملف أكبر من 10MB', 413);
+    parts.push(chunk);
+  }
+  const data = Buffer.concat(parts);
+  const hex = data.subarray(0, 12).toString('hex');
+  if (kind === 'file') {
+    name = name.replace(/[^\p{L}\p{N} ._()-]/gu, '').slice(-100);
+    if (!/\.(pdf|docx|xlsx|pptx|txt|csv|zip)$/i.test(name)) bad('ملف غير مدعوم');
+  } else if (kind === 'voice') {
+    if (hex.startsWith('1a45dfa3')) name = 'voice.webm';
+    else if (hex.startsWith('4f676753')) name = 'voice.ogg';
+    else if (hex.slice(8, 16) === '66747970') name = 'voice.m4a';
+    else bad('ملف غير مدعوم');
+  } else if ((kind === 'image' || kind === 'once') && hex.startsWith('ffd8ff')) name = 'chatly.jpg';
+  else bad('ملف غير مدعوم');
+  const id = randomUUID();
+  const used = await db.query('SELECT COALESCE(SUM(length(data)), 0)::int AS n FROM files WHERE owner = $1', [owner]);
+  if (used.rows[0].n + data.length > 50 * 1024 * 1024) bad('امتلأت مساحتك (50MB)', 413);
+  await db.query('INSERT INTO files VALUES($1, $2, $3)', [id, owner, data]);
+  return { id, name: name, size: data.length };
+}
+
+async function send(db: Db, req: Request, res: Response, id?: string, type = 'image/jpeg') {
+  const row = id ? (await db.query('SELECT data FROM files WHERE id = $1', [id])).rows[0] : null;
+  if (!row) throw new HttpException('غير موجود', 404);
+  const data = Buffer.from(row.data);
+  res.set({ 'X-Content-Type-Options': 'nosniff', 'Content-Type': type, 'Accept-Ranges': 'bytes' });
+  if (!res.get('Cache-Control')) res.set('Cache-Control', 'private, no-cache');
+  // Safari يحتاج أجزاء الملف لتشغيل الصوت
+  const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? '');
+  const from = range ? Number(range[1]) : 0;
+  const to = range?.[2] ? Math.min(Number(range[2]), data.length - 1) : data.length - 1;
+  if (range && from <= to) res.status(206).set('Content-Range', `bytes ${from}-${to}/${data.length}`);
+  res.end(range && from <= to ? data.subarray(from, to + 1) : data);
+}
+
+@Controller('media')
+export class MediaController {
+  constructor(@Inject(DB) private db: Db, @Inject(AuthController) private auth: AuthController) {}
+
+  @Post('avatar')
+  @HttpCode(200)
+  async set(@Req() req: Request) {
+    const me = await this.auth.user(req);
+    this.auth.limit('avatar:' + me.id, 20);
+    const { id } = await saveMedia(this.db, me.id, req, 'image');
+    await this.db.query('UPDATE users SET avatar = $1 WHERE id = $2', [id, me.id]);
+    await removeFile(this.db, me.avatar);
+    return {};
+  }
+
+  @Post('avatar/delete')
+  @HttpCode(200)
+  async unset(@Req() req: Request) {
+    const me = await this.auth.user(req);
+    await this.db.query('UPDATE users SET avatar = NULL WHERE id = $1', [me.id]);
+    await removeFile(this.db, me.avatar);
+    return {};
+  }
+
+  @Get('avatar/:username')
+  async avatar(@Req() req: Request, @Param('username') name: string, @Res() res: Response) {
+    const me = await this.auth.user(req);
+    const { rows } = await this.db.query(
+      `SELECT u.avatar FROM users u WHERE u.username = $1 AND NOT EXISTS
+       (SELECT 1 FROM blocks k WHERE (k.a = u.id AND k.b = $2) OR (k.b = u.id AND k.a = $2))`, [name, me.id]);
+    await send(this.db, req, res, rows[0]?.avatar);
+  }
+
+  // المرفق لا يراه إلا عضو في المحادثة
+  @Get('file/:id')
+  async get(@Req() req: Request, @Param('id') id: string, @Res() res: Response) {
+    const me = await this.auth.user(req);
+    const { rows } = await this.db.query(
+      `SELECT m.media, m.kind, m.name, m.sender_id FROM messages m
+       JOIN conversation_members c ON c.conversation_id = m.conversation_id
+       WHERE m.media = $1 AND c.user_id = $2`, [id, me.id]);
+    const r = rows[0];
+    if (!r) return send(this.db, req, res);
+    if (r.kind === 'once') {
+      if (r.sender_id === me.id) bad('للمستلم فقط', 403);
+      const first = await this.db.query(
+        'UPDATE messages SET opened_at = now() WHERE media = $1 AND opened_at IS NULL RETURNING 1', [id]);
+      if (!first.rows[0]) bad('تمت مشاهدتها', 410);
+      res.set('Cache-Control', 'no-store');
+      delete req.headers.range;
+      await send(this.db, req, res, id);
+      return removeFile(this.db, id);
+    }
+    if (r.kind === 'file') res.attachment(r.name);
+    const voice = r.name?.endsWith('m4a') ? 'audio/mp4' : r.name?.endsWith('ogg') ? 'audio/ogg' : 'audio/webm';
+    await send(this.db, req, res, r.media, r.kind === 'file' ? 'application/octet-stream' : r.kind === 'voice' ? voice : 'image/jpeg');
+  }
+}

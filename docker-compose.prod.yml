@@ -1,0 +1,25 @@
+# على الخادم: docker compose -f docker-compose.prod.yml up -d --build
+# يعمل وحده ويعيد التشغيل بعد أي انقطاع. يحتاج أمامه HTTPS (مثل Caddy)
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    environment:
+      DB_HOST: db
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?}"
+      TRUST_PROXY: "1"
+      NODE_ENV: production
+      BREVO_API_KEY: "${BREVO_API_KEY:-}"
+      MAIL_FROM: "${MAIL_FROM:-}"
+      BREVO_SENDER_NAME: "${BREVO_SENDER_NAME:-Chatly}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+    ports: ["127.0.0.1:3000:3000"]
+    volumes: ["uploads:/data/uploads"]
+    depends_on: { db: { condition: service_healthy } }
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment: { POSTGRES_USER: app, POSTGRES_DB: app, POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?}" }
+    volumes: ["pg:/var/lib/postgresql/data"]
+    healthcheck: { test: ["CMD", "pg_isready", "-U", "app"], interval: 5s, retries: 10 }
+volumes: { pg: {}, uploads: {} }

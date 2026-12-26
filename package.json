@@ -1,0 +1,2 @@
+{ "name": "platform", "private": true,
+  "scripts": { "dev": "pnpm --filter api dev", "build": "pnpm -r build", "test": "pnpm -r test" } }
