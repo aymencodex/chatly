@@ -1,4 +1,4 @@
-import { Controller, DynamicModule, Get, Res } from '@nestjs/common';
+import { Controller, DynamicModule, Get, Query, Res } from '@nestjs/common';
 import type { Response } from 'express';
 import { existsSync } from 'fs';
 import { join } from 'path';
@@ -22,7 +22,7 @@ export class AppController {
 
   // تشخيص البريد: يتحقق من صلاحية مفتاح Brevo ومن أن بريد المرسل مُفعّل، دون كشف أي مفاتيح
   @Get('health/mail')
-  async mailCheck() {
+  async mailCheck(@Query('test') test?: string) {
     const key = (process.env.BREVO_API_KEY ?? '').trim();
     const from = (process.env.MAIL_FROM ?? '').trim();
     const out: Record<string, unknown> = {
@@ -48,6 +48,23 @@ export class AppController {
         const match = senders.find((x) => String(x?.email ?? '').toLowerCase() === from.toLowerCase());
         out.sendersCount = senders.length;
         out.senderVerified = !!match && !!match.active;
+      }
+      if (test === '1') {
+        const t = await fetch('https://api.brevo.com/v3/smtp/email', {
+          method: 'POST',
+          headers: { ...headers, 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(15000),
+          body: JSON.stringify({
+            sender: { name: process.env.BREVO_SENDER_NAME || 'Chatly', email: from },
+            to: [{ email: from }],
+            subject: 'Chatly: اختبار البريد',
+            textContent: 'هذه رسالة اختبار من Chatly. إذا وصلتك فهذا يعني أن إعداد البريد يعمل.',
+          }),
+        });
+        const tj: any = await t.json().catch(() => null);
+        out.sendStatus = t.status;
+        out.sendOk = t.ok;
+        out.sendMessage = tj?.messageId ?? tj?.message ?? tj?.error ?? (t.ok ? 'ok' : 'unknown');
       }
     } catch (e: any) {
       out.error = String(e?.message ?? e).slice(0, 200);
