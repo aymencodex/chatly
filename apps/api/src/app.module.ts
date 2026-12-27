@@ -169,6 +169,16 @@ export class AppController {
     res.sendFile(file('landing.html'));
   }
 
+  // معاينة تصميم مستقلة (Liquid Glass): صفحة ثابتة لا تمس التطبيق الأساسي
+  @Get(['preview-liquid', 'preview-liquid.html'])
+  previewLiquid(@Res() res: Response) {
+    res.set({
+      'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      'Cache-Control': 'no-cache',
+    });
+    res.type('html').sendFile(file('preview-liquid.html'));
+  }
+
   // تطبيق الدردشة (يعرض شاشة الدخول إن لم تكن مسجلاً)
   @Get(['app', 'login', 'signup'])
   appPage(@Res() res: Response) {
