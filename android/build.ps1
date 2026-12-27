@@ -3,7 +3,7 @@
 param(
   [string]$JdkDir = $env:JAVA_HOME,
   [string]$AndroidSdk = "$env:LOCALAPPDATA\Android\Sdk",
-  [string]$StartUrl = "https://chatly.onrender.com/app",
+  [string]$StartUrl = "https://chatly-xlun.onrender.com/app",
   [string]$KeyPassword = "chatly2026"
 )
 $ErrorActionPreference = 'Continue'

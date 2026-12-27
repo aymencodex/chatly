@@ -41,4 +41,4 @@
 
 - **Windows (EXE)**: المصدر في `desktop/` (Electron). البناء: `cd desktop && npm install && npm run build`، ثم انسخ `desktop/dist/Chatly-Windows.exe` إلى `apps/api/public/downloads/`.
 - **Android (APK)**: المصدر في `android/`. البناء عبر `android/build.ps1` (يحتاج Android SDK + JDK)، والنتيجة تُنسخ إلى `apps/api/public/downloads/Chatly-Android.apk`.
-- التطبيقان يفتحان الموقع المنشور (`https://chatly.onrender.com/app` افتراضياً)؛ لتغيير العنوان عدّل `DEFAULT_URL` في `desktop/main.js` و`START_URL` في `android/.../MainActivity.java` ثم أعد البناء.
+- التطبيقان يفتحان الموقع المنشور (`https://chatly-xlun.onrender.com/app` افتراضياً)؛ لتغيير العنوان عدّل `DEFAULT_URL` في `desktop/main.js` و`START_URL` في `android/.../MainActivity.java` ثم أعد البناء.

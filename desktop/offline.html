@@ -27,7 +27,7 @@
     <h1>تعذر الاتصال بالخادم</h1>
     <p>تأكد من اتصالك بالإنترنت، أو أن الموقع يعمل. إن كانت خدمة Render في وضع السكون فقد يستغرق التشغيل الأول حوالي 30 ثانية — أعد المحاولة.</p>
     <code id="err"></code>
-    <input id="url" dir="ltr" spellcheck="false" placeholder="https://chatly.onrender.com/app" aria-label="عنوان الخادم">
+    <input id="url" dir="ltr" spellcheck="false" placeholder="https://chatly-xlun.onrender.com/app" aria-label="عنوان الخادم">
     <button id="retry" type="button">إعادة المحاولة / فتح العنوان</button>
     <small>يمكنك أيضاً وضع ملف <b>chatly.json</b> بجانب التطبيق يحتوي <span dir="ltr">{"url":"https://..."}</span></small>
   </div>
@@ -35,7 +35,7 @@
   const params = new URLSearchParams(location.search);
   const saved = localStorage.getItem('chatly_url') || '';
   const input = document.getElementById('url');
-  input.value = params.get('url') || saved || 'https://chatly.onrender.com/app';
+  input.value = params.get('url') || saved || 'https://chatly-xlun.onrender.com/app';
   document.getElementById('err').textContent = params.get('err') || 'لا يوجد اتصال';
   function normalize(value) {
     let v = String(value || '').trim();

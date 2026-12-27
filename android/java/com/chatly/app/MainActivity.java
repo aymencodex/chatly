@@ -28,7 +28,7 @@ import java.util.List;
  */
 public class MainActivity extends Activity {
   // عنوان الموقع المنشور (غيّره هنا أو في build.ps1 عبر -StartUrl ثم أعد البناء)
-  public static final String START_URL = "https://chatly.onrender.com/app";
+  public static final String START_URL = "https://chatly-xlun.onrender.com/app";
 
   private static final int FILE_CHOOSER = 1001;
   private static final int PERMISSION_REQUEST = 1002;

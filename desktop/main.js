@@ -6,7 +6,7 @@ const { app, BrowserWindow, shell, session, Menu } = require('electron');
 const path = require('path');
 const fs = require('fs');
 
-const DEFAULT_URL = process.env.CHATLY_URL || 'https://chatly.onrender.com/app';
+const DEFAULT_URL = process.env.CHATLY_URL || 'https://chatly-xlun.onrender.com/app';
 const OFFLINE = path.join(__dirname, 'offline.html');
 let win = null;
 
