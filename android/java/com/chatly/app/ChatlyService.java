@@ -51,9 +51,12 @@ public class ChatlyService extends Service {
   private static final String CH_SERVICE = "chatly_service";
   private static final String CH_MSG = "chatly_messages";
   private static final String CH_CALL = "chatly_calls";
+  private static final String CH_MISSED = "chatly_missed";
   private static final int ID_SERVICE = 1000;
   private static final int ID_CALL = 1001;
   private static final int ID_MSG_BASE = 2000;
+  private static final int ID_MISSED_BASE = 3000;
+  private static final String UA = "ChatlyAndroid/1.5";
   private static final long CALL_TTL_MS = 45000L;
 
   private static final Object LOCK = new Object();
@@ -75,6 +78,7 @@ public class ChatlyService extends Service {
   private String myUsername = "";
   private final Map<String, String> names = new HashMap<>();
   private final Map<String, String> groups = new HashMap<>();
+  private final java.util.Set<String> muted = new java.util.HashSet<>();
   private MediaPlayer player;
   private Vibrator vibrator;
 
@@ -223,6 +227,17 @@ public class ChatlyService extends Service {
       call.enableVibration(false);
       call.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
       nm.createNotificationChannel(call);
+
+      NotificationChannel missed = new NotificationChannel(CH_MISSED, "المكالمات الفائتة", NotificationManager.IMPORTANCE_HIGH);
+      missed.setDescription("إشعارات المكالمات الفائتة");
+      AudioAttributes mattrs = new AudioAttributes.Builder()
+          .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+          .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build();
+      missed.setSound(Settings.System.DEFAULT_NOTIFICATION_URI, mattrs);
+      missed.enableVibration(true);
+      missed.setVibrationPattern(new long[] { 0, 300, 150, 300 });
+      missed.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+      nm.createNotificationChannel(missed);
     } catch (Throwable ignored) {
     }
   }
@@ -492,7 +507,7 @@ public class ChatlyService extends Service {
       c.setRequestProperty("Content-Type", "application/json");
       c.setRequestProperty("Accept", "application/json");
       c.setRequestProperty("Cookie", cookie);
-      c.setRequestProperty("User-Agent", "ChatlyAndroid/1.4");
+      c.setRequestProperty("User-Agent", UA);
       JSONObject data = new JSONObject();
       data.put("kind", "end");
       JSONObject body = new JSONObject();
@@ -613,8 +628,9 @@ public class ChatlyService extends Service {
     if ("voice".equals(kind)) return "🎤 رسالة صوتية";
     if ("file".equals(kind)) return "📎 " + (name.isEmpty() ? "ملف" : name);
     if ("once".equals(kind)) return "👁️ صورة (تُعرض مرة واحدة)";
+    if ("sticker".equals(kind)) return "🔒 ملصق";
     if (body.isEmpty()) return "رسالة جديدة";
-    if (body.startsWith("e2e1:")) return "🔒 رسالة جديدة";
+    if (body.startsWith("e2e")) return "🔒 رسالة جديدة";
     return body.length() > 140 ? body.substring(0, 140) + "…" : body;
   }
 
@@ -719,7 +735,7 @@ public class ChatlyService extends Service {
       c.setReadTimeout(8000);
       c.setRequestProperty("Cookie", cookie);
       c.setRequestProperty("Accept", "application/json");
-      c.setRequestProperty("User-Agent", "ChatlyAndroid/1.4");
+      c.setRequestProperty("User-Agent", UA);
       int code = c.getResponseCode();
       if (code != 200) return null;
       return readAll(c.getInputStream());
@@ -779,7 +795,90 @@ public class ChatlyService extends Service {
       }
     } catch (Throwable ignored) {
     }
+    try {
+      String pr = httpGet(baseUrl() + "/chat/prefs", cookie);
+      if (pr != null) {
+        JSONArray arr = new JSONArray(pr);
+        java.util.Set<String> next = new java.util.HashSet<>();
+        for (int i = 0; i < arr.length(); i++) {
+          JSONObject p = arr.optJSONObject(i);
+          if (p != null && p.optBoolean("muted", false)) {
+            String conv = p.optString("conv", "");
+            if (!conv.isEmpty()) next.add(conv);
+          }
+        }
+        synchronized (muted) {
+          muted.clear();
+          muted.addAll(next);
+        }
+      }
+    } catch (Throwable ignored) {
+    }
     return true;
+  }
+
+  private void fetchPrefs(String cookie) {
+    try {
+      String pr = httpGet(baseUrl() + "/chat/prefs", cookie);
+      if (pr == null) return;
+      JSONArray arr = new JSONArray(pr);
+      java.util.Set<String> next = new java.util.HashSet<>();
+      for (int i = 0; i < arr.length(); i++) {
+        JSONObject p = arr.optJSONObject(i);
+        if (p != null && p.optBoolean("muted", false)) {
+          String conv = p.optString("conv", "");
+          if (!conv.isEmpty()) next.add(conv);
+        }
+      }
+      synchronized (muted) {
+        muted.clear();
+        muted.addAll(next);
+      }
+    } catch (Throwable ignored) {
+    }
+  }
+
+  private boolean isMuted(String conv) {
+    synchronized (muted) {
+      return muted.contains(conv);
+    }
+  }
+
+  private void showMissedCall(String from, String name, boolean video) {
+    if (from == null || from.isEmpty()) return;
+    if (name == null || name.isEmpty()) name = displayName(from);
+    int id = ID_MISSED_BASE + (from.hashCode() & 0x3FF);
+    PendingIntent pi = openAppIntent(id, from, name, false);
+    Notification.Builder b = baseBuilder(CH_MISSED)
+        .setSmallIcon(R.drawable.ic_stat_chat)
+        .setContentTitle("مكالمة فائتة")
+        .setContentText(name + (video ? " · مكالمة فيديو" : " · مكالمة صوتية"))
+        .setStyle(new Notification.BigTextStyle().bigText(name + (video ? " — مكالمة فيديو فائتة" : " — مكالمة صوتية فائتة")))
+        .setAutoCancel(true)
+        .setContentIntent(pi)
+        .setCategory(Notification.CATEGORY_MISSED_CALL)
+        .setShowWhen(true)
+        .setWhen(System.currentTimeMillis());
+    if (Build.VERSION.SDK_INT < 26) {
+      b.setPriority(Notification.PRIORITY_HIGH);
+      b.setDefaults(Notification.DEFAULT_SOUND | Notification.DEFAULT_VIBRATE);
+    }
+    try {
+      nm.notify(id, b.build());
+    } catch (Throwable ignored) {
+    }
+  }
+
+  private void refreshPrefsAsync() {
+    Thread t = new Thread(() -> {
+      try {
+        String cookie = getCookie();
+        if (cookie != null && cookie.contains("sid=")) fetchPrefs(cookie);
+      } catch (Throwable ignored) {
+      }
+    }, "chatly-prefs");
+    t.setDaemon(true);
+    t.start();
   }
 
   private void handlePush(String text) {
@@ -790,10 +889,33 @@ public class ChatlyService extends Service {
         handleCall(m);
         return;
       }
+      if ("call-missed".equals(type)) {
+        String from = m.optString("from", "");
+        String name = m.optString("name", "");
+        boolean video = m.optBoolean("video", false);
+        boolean wasRinging;
+        synchronized (LOCK) {
+          wasRinging = pendingCall != null && from.equals(pendingCall.optString("from", ""));
+        }
+        if (wasRinging) {
+          clearPending();
+          main.post(this::stopRingingAndCancelCall);
+        }
+        if (!visible) main.post(() -> showMissedCall(from, name, video));
+        return;
+      }
+      if ("prefs".equals(type)) {
+        refreshPrefsAsync();
+        return;
+      }
       if (!m.has("sender")) return;
       String sender = m.optString("sender", "");
       if (sender.isEmpty() || sender.equals(myUsername)) return;
       if (visible) return; // التطبيق مفتوح أمام المستخدم
+      String gid = m.optString("group", "");
+      if ("null".equals(gid)) gid = "";
+      String conv = gid.isEmpty() ? sender : "g:" + gid;
+      if (isMuted(conv)) return;
       showMessageNotification(m, sender);
     } catch (Throwable ignored) {
     }

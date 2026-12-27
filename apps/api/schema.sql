@@ -57,3 +57,50 @@ CREATE TABLE IF NOT EXISTS notifications (
   created_at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS public_keys (user_id uuid PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, key text NOT NULL);
 CREATE TABLE IF NOT EXISTS files (id uuid PRIMARY KEY, owner uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE, data bytea NOT NULL);
+
+-- Chatly 1.5: multi-device E2E, messaging, management, calls, push
+CREATE TABLE IF NOT EXISTS device_keys (
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  device_id text NOT NULL,
+  key text NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, device_id));
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS reply_to bigint;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS edited_at timestamptz;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS pinned_at timestamptz;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS pinned_by uuid;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS expires_at timestamptz;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS invite_token text UNIQUE;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS avatar text;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS ttl_seconds int NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS reactions (
+  message_seq bigint NOT NULL REFERENCES messages(seq) ON DELETE CASCADE,
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  emoji text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (message_seq, user_id, emoji));
+CREATE TABLE IF NOT EXISTS chat_prefs (
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  conv text NOT NULL,
+  muted boolean NOT NULL DEFAULT false,
+  pinned boolean NOT NULL DEFAULT false,
+  archived boolean NOT NULL DEFAULT false,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, conv));
+CREATE TABLE IF NOT EXISTS calls (
+  id bigserial PRIMARY KEY,
+  caller uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  callee uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  video boolean NOT NULL DEFAULT false,
+  status text NOT NULL DEFAULT 'ringing',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  answered_at timestamptz,
+  ended_at timestamptz,
+  duration int NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS push_subs (
+  endpoint text PRIMARY KEY,
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  p256dh text NOT NULL,
+  auth text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS kv (k text PRIMARY KEY, v text NOT NULL);

@@ -86,6 +86,33 @@ export class MediaController {
     await send(this.db, req, res, rows[0]?.avatar);
   }
 
+  // صورة المجموعة: المشرف فقط يغيّرها، والأعضاء فقط يرونها
+  @Post('group/:id/avatar')
+  @HttpCode(200)
+  async setGroup(@Req() req: Request, @Param('id') id: string) {
+    const me = await this.auth.user(req);
+    this.auth.limit('gavatar:' + me.id, 30);
+    const { rows } = await this.db.query(
+      `SELECT c.avatar FROM conversations c JOIN conversation_members m ON m.conversation_id = c.id
+       WHERE c.id::text = $1 AND m.user_id = $2 AND m.admin AND c.title IS NOT NULL`, [id, me.id]);
+    if (!rows[0]) throw new HttpException('للمشرف فقط', 403);
+    const { id: fileId } = await saveMedia(this.db, me.id, req, 'image');
+    await this.db.query('UPDATE conversations SET avatar = $1 WHERE id::text = $2', [fileId, id]);
+    await removeFile(this.db, rows[0].avatar);
+    return {};
+  }
+
+  @Get('group/:id/avatar')
+  async groupAvatar(@Req() req: Request, @Param('id') id: string, @Res() res: Response) {
+    const me = await this.auth.user(req);
+    const { rows } = await this.db.query(
+      `SELECT c.avatar FROM conversations c JOIN conversation_members m ON m.conversation_id = c.id
+       WHERE c.id::text = $1 AND m.user_id = $2 AND c.title IS NOT NULL`, [id, me.id]);
+    if (!rows[0]?.avatar) throw new HttpException('غير موجود', 404);
+    res.set('Cache-Control', 'private, max-age=300');
+    await send(this.db, req, res, rows[0].avatar);
+  }
+
   // المرفق لا يراه إلا عضو في المحادثة
   @Get('file/:id')
   async get(@Req() req: Request, @Param('id') id: string, @Res() res: Response) {

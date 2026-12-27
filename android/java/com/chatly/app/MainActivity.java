@@ -86,7 +86,7 @@ public class MainActivity extends Activity {
     s.setAllowFileAccess(false);
     s.setAllowContentAccess(false);
     s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
-    s.setUserAgentString(s.getUserAgentString() + " ChatlyAndroid/1.4");
+    s.setUserAgentString(s.getUserAgentString() + " ChatlyAndroid/1.5");
     if (Build.VERSION.SDK_INT >= 26) s.setSafeBrowsingEnabled(true);
     CookieManager.getInstance().setAcceptCookie(true);
     CookieManager.getInstance().setAcceptThirdPartyCookies(web, false);

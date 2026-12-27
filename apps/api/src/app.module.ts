@@ -1,13 +1,30 @@
-import { Controller, DynamicModule, Get, Query, Res } from '@nestjs/common';
+import { Controller, DynamicModule, Get, Param, Query, Res } from '@nestjs/common';
 import type { Response } from 'express';
 import { existsSync } from 'fs';
 import { join } from 'path';
 import { AuthController, Db, DB } from './auth';
 import { ChatController, Hub } from './chat';
 import { MediaController } from './media';
+import { PushService } from './push';
 
 const root = process.cwd();
 const file = (...parts: string[]) => join(root, 'public', ...parts);
+
+export const APP_VERSION = '1.5.0';
+export const CHANGELOG = [
+  { version: '1.5.0', title: 'Chatly 1.5 — تحديث كبير', items: [
+    'إصلاح فك التشفير على هذا الجهاز مع تشفير متعدد الأجهزة ومجموعات مشفرة طرفاً لطرف',
+    'رد واقتباس، تفاعلات، تعديل، تثبيت، تحويل، بحث داخل المحادثة، اختيار إيموجي وملصقات',
+    'كتم وتثبيت وأرشفة المحادثات، الرسائل المختفية، قفل التطبيق برمز PIN',
+    'مكالمات: سجل مكالمات، إشعار مكالمة فائتة، رنين وتركيز تلقائي على Windows، مشاركة الشاشة',
+    'ذكاء اصطناعي: ترجمة، ردود ذكية، ملخص للمجموعة، تفريغ صوتي',
+    'روابط دعوة المجموعات وصورتها والإشارات @، PWA وإشعارات Web Push للآيفون، تحديث تلقائي والتخزين دون اتصال',
+  ] },
+  { version: '1.4.0', title: 'الإشعارات والمكالمات في الخلفية', items: [
+    'خدمة أمامية لأندرويد تُبقي الإشعارات والمكالمات شغالة بعد الخروج من التطبيق',
+    'تطبيق Windows يبقى في شريط النظام ويُظهر الإشعارات والمكالمات',
+  ] },
+];
 
 @Controller()
 export class AppController {
@@ -15,9 +32,41 @@ export class AppController {
   check() {
     return {
       status: 'ok',
+      version: APP_VERSION,
       email: !!(process.env.BREVO_API_KEY && process.env.MAIL_FROM),
       ai: !!process.env.GEMINI_API_KEY,
     };
+  }
+
+  @Get('version')
+  version() {
+    return {
+      version: APP_VERSION, android: '1.5', androidCode: 3, windows: '1.5.0',
+      changelog: CHANGELOG,
+      downloads: { android: '/download/android', windows: '/download/windows' },
+    };
+  }
+
+  // رابط دعوة مجموعة: نفس التطبيق، والواجهة تنضم بعد تسجيل الدخول
+  @Get('join/:token')
+  join(@Param('token') _token: string, @Res() res: Response) {
+    res.sendFile(file('index.html'));
+  }
+
+  @Get('sw.js')
+  sw(@Res() res: Response) {
+    res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.type('application/javascript').sendFile(file('sw.js'));
+  }
+
+  @Get('qr.png')
+  qr(@Res() res: Response) {
+    res.sendFile(file('qr.png'));
+  }
+
+  @Get('icon-192.png')
+  icon192(@Res() res: Response) {
+    res.sendFile(file('icon-192.png'));
   }
 
   // تشخيص البريد: يتحقق من صلاحية مفتاح Brevo ومن أن بريد المرسل مُفعّل، دون كشف أي مفاتيح
@@ -120,11 +169,21 @@ export class AppController {
     return {
       name: 'Chatly',
       short_name: 'Chatly',
+      description: 'دردشة سريعة وآمنة مع تشفير طرف-لطرف',
       start_url: '/app',
+      scope: '/',
       display: 'standalone',
+      orientation: 'any',
       background_color: '#0f1420',
       theme_color: '#0a5cff',
-      icons: [{ src: '/logo.png', sizes: '512x512', type: 'image/png' }],
+      icons: [
+        { src: '/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+        { src: '/logo.png', sizes: '512x512', type: 'image/png', purpose: 'any maskable' },
+      ],
+      shortcuts: [
+        { name: 'المحادثات', url: '/app', icons: [{ src: '/logo.png', sizes: '512x512', type: 'image/png' }] },
+        { name: 'المساعد الذكي', url: '/app#bot', icons: [{ src: '/logo.png', sizes: '512x512', type: 'image/png' }] },
+      ],
     };
   }
 
@@ -141,6 +200,6 @@ export class AppController {
 
 export class AppModule {
   static with(db: Db): DynamicModule {
-    return { module: AppModule, controllers: [AppController, AuthController, ChatController, MediaController], providers: [AuthController, Hub, { provide: DB, useValue: db }] };
+    return { module: AppModule, controllers: [AppController, AuthController, ChatController, MediaController], providers: [AuthController, Hub, PushService, { provide: DB, useValue: db }] };
   }
 }

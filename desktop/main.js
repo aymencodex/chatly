@@ -2,7 +2,7 @@
 // يحمّل الموقع المنشور في نافذة مستقلة. لتغيير العنوان:
 //  - ضع ملف chatly.json بجانب الملف التنفيذي: { "url": "https://example.com/app" }
 //  - أو متغير البيئة CHATLY_URL
-const { app, BrowserWindow, shell, session, Menu, Tray, nativeImage, ipcMain, Notification } = require('electron');
+const { app, BrowserWindow, shell, session, Menu, Tray, nativeImage, ipcMain, Notification, desktopCapturer } = require('electron');
 const path = require('path');
 const fs = require('fs');
 
@@ -11,6 +11,8 @@ const OFFLINE = path.join(__dirname, 'offline.html');
 let win = null;
 let tray = null;
 let quitting = false;
+let ringTimer = null;
+let ringTitle = '';
 
 function configDir() {
   if (process.env.PORTABLE_EXECUTABLE_DIR) return process.env.PORTABLE_EXECUTABLE_DIR;
@@ -90,6 +92,9 @@ function createWindow() {
   });
 
   win.once('ready-to-show', () => win.show());
+  win.on('focus', () => {
+    if (win && !win.isDestroyed()) win.flashFrame(false);
+  });
   // الإغلاق (X) يُخفي النافذة إلى شريط النظام بدل إنهاء التطبيق،
   // حتى تستمر الإشعارات والمكالمات بالوصول. الخروج الحقيقي من قائمة الشريط.
   win.on('close', (event) => {
@@ -141,6 +146,17 @@ if (!gotLock) {
   // الضغط على إشعار أو أي طلب من الصفحة لإظهار النافذة
   ipcMain.on('chatly:focus', () => showWindow());
 
+  // إصدار التطبيق (يُقرأ من package.json)
+  ipcMain.on('chatly:version', (event) => {
+    event.returnValue = app.getVersion();
+  });
+
+  // رنين المكالمات الواردة: إظهار النافذة وتركيزها + صوت متكرر + وميض شريط المهام
+  ipcMain.on('chatly:ring', (_event, on, name) => {
+    if (on) startRing(String(name || ''));
+    else stopRing();
+  });
+
   // إشعارات نظام (رسائل/مكالمات) تظهر حتى لو كانت النافذة مخفية
   ipcMain.on('chatly:notify', (_event, title, body) => {
     try {
@@ -163,13 +179,22 @@ if (!gotLock) {
     app.setAppUserModelId('com.chatly.desktop');
     Menu.setApplicationMenu(buildMenu());
 
-    // السماح بالإشعارات والكاميرا/الميكروفون وكتابة الحافظة داخل التطبيق فقط
-    const allowed = new Set(['notifications', 'media', 'clipboard-sanitized-write', 'fullscreen']);
+    // السماح بالإشعارات والكاميرا/الميكروفون ومشاركة الشاشة وكتابة الحافظة داخل التطبيق فقط
+    const allowed = new Set(['notifications', 'media', 'display-capture', 'clipboard-sanitized-write', 'fullscreen']);
     session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
       callback(allowed.has(permission));
     });
     session.defaultSession.setPermissionCheckHandler((_wc, permission) => allowed.has(permission));
-    session.defaultSession.setDisplayMediaRequestHandler((_request, callback) => callback({}));
+    // مشاركة الشاشة: نلتقط الشاشة الرئيسية تلقائياً (أول مصدر) عند طلب الصفحة
+    session.defaultSession.setDisplayMediaRequestHandler((_request, callback) => {
+      desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 0, height: 0 } })
+        .then((sources) => {
+          const screen = sources.find((s) => s.id.startsWith('screen:')) || sources[0];
+          if (screen) callback({ video: screen });
+          else callback({});
+        })
+        .catch(() => callback({}));
+    });
 
     createWindow();
     createTray();
@@ -193,6 +218,52 @@ function showWindow() {
   if (win.isMinimized()) win.restore();
   win.show();
   win.focus();
+}
+
+function startRing(name) {
+  stopRing();
+  try {
+    if (win && !win.isDestroyed()) {
+      if (win.isMinimized()) win.restore();
+      // إظهار النافذة فوق كل شيء لحظة ورود المكالمة لضمان التركيز التلقائي على Windows
+      win.setAlwaysOnTop(true, 'screen-saver');
+      win.show();
+      win.focus();
+      setTimeout(() => {
+        try {
+          if (win && !win.isDestroyed()) win.setAlwaysOnTop(false);
+        } catch {}
+      }, 1200);
+      win.flashFrame(true);
+      ringTitle = name ? `Chatly — مكالمة واردة من ${name}` : 'Chatly — مكالمة واردة';
+      win.setTitle(ringTitle);
+    }
+  } catch {}
+  const beep = () => {
+    try {
+      shell.beep();
+    } catch {}
+  };
+  beep();
+  ringTimer = setInterval(() => {
+    beep();
+    setTimeout(beep, 320);
+  }, 2400);
+}
+
+function stopRing() {
+  if (ringTimer) {
+    clearInterval(ringTimer);
+    ringTimer = null;
+  }
+  ringTitle = '';
+  try {
+    if (win && !win.isDestroyed()) {
+      win.setTitle('Chatly');
+      win.flashFrame(false);
+      win.setAlwaysOnTop(false);
+    }
+  } catch {}
 }
 
 function createTray() {

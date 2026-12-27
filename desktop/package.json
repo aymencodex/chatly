@@ -1,6 +1,6 @@
 {
   "name": "chatly-desktop",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "private": true,
   "description": "Chatly desktop client for Windows",
   "main": "main.js",
@@ -17,7 +17,7 @@
   "build": {
     "appId": "com.chatly.desktop",
     "productName": "Chatly",
-    "copyright": "Copyright Â© 2026 Chatly",
+    "copyright": "Copyright © 2026 Chatly",
     "directories": {
       "output": "dist"
     },

@@ -16,6 +16,8 @@ it('sets headers, blocks foreign origins, weak passwords and brute force', async
 
   const page = await http.get('/').expect(200);
   expect(page.headers['content-security-policy']).toContain("script-src 'self' 'sha256-");
+  expect(page.headers['content-security-policy']).toContain("worker-src 'self'");
+  expect(page.headers['content-security-policy']).toContain("manifest-src 'self'");
   expect(page.headers['x-frame-options']).toBe('DENY');
   expect(page.headers['x-powered-by']).toBeUndefined();
   await http.post('/auth/logout').set('Origin', 'https://evil.test').expect(403);

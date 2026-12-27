@@ -17,7 +17,8 @@ export function harden(app: { use: (...a: any[]) => any; getHttpAdapter: () => a
     "default-src 'self'",
     `script-src 'self' 'sha256-${createHash('sha256').update(inline).digest('base64')}'`,
     "style-src 'self' 'unsafe-inline'", "img-src 'self' blob: data:", "media-src 'self' blob:",
-    "connect-src 'self' ws: wss:", "object-src 'none'", "base-uri 'none'", "form-action 'self'", "frame-ancestors 'none'",
+    "connect-src 'self' ws: wss:", "worker-src 'self'", "manifest-src 'self'",
+    "object-src 'none'", "base-uri 'none'", "form-action 'self'", "frame-ancestors 'none'",
   ].join('; ');
 
   const hits = new Map<string, { n: number; until: number }>();
