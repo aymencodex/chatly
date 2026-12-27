@@ -56,7 +56,7 @@ public class ChatlyService extends Service {
   private static final int ID_CALL = 1001;
   private static final int ID_MSG_BASE = 2000;
   private static final int ID_MISSED_BASE = 3000;
-  private static final String UA = "ChatlyAndroid/1.5";
+  private static final String UA = "ChatlyAndroid/1.5.1";
   private static final long CALL_TTL_MS = 45000L;
 
   private static final Object LOCK = new Object();

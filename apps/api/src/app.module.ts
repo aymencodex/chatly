@@ -1,6 +1,7 @@
 import { Controller, DynamicModule, Get, Param, Query, Res } from '@nestjs/common';
 import type { Response } from 'express';
-import { existsSync } from 'fs';
+import { createHash } from 'crypto';
+import { existsSync, readFileSync, statSync } from 'fs';
 import { join } from 'path';
 import { AuthController, Db, DB } from './auth';
 import { ChatController, Hub } from './chat';
@@ -10,8 +11,36 @@ import { PushService } from './push';
 const root = process.cwd();
 const file = (...parts: string[]) => join(root, 'public', ...parts);
 
-export const APP_VERSION = '1.5.0';
+export const APP_VERSION = '1.5.1';
+export const ANDROID_VERSION = '1.5.1';
+export const ANDROID_CODE = 4;
+export const WINDOWS_VERSION = '1.5.1';
+
+type FileMeta = { version: string; code?: number; url: string; size: number; sha256: string };
+const metaCache: Record<string, FileMeta> = {};
+// معلومات الملفات تُحسب مرة واحدة (الحجم + بصمة SHA-256) حتى يتحقق التطبيق من سلامة التحديث
+function fileMeta(name: string, version: string, url: string, code?: number): FileMeta | null {
+  if (metaCache[name]) return metaCache[name];
+  const p = file('downloads', name);
+  if (!existsSync(p)) return null;
+  const meta: FileMeta = {
+    version,
+    ...(code ? { code } : {}),
+    url,
+    size: statSync(p).size,
+    sha256: createHash('sha256').update(readFileSync(p)).digest('hex'),
+  };
+  metaCache[name] = meta;
+  return meta;
+}
+
 export const CHANGELOG = [
+  { version: '1.5.1', title: 'Chatly 1.5.1 — تحديثات تلقائية وأمان أقوى', items: [
+    'تحديث تلقائي داخل التطبيق: تطبيق Windows يُنزّل التحديث في الخلفية ويتحقق من بصمة SHA-256 ثم يثبّته بضغطة «تحديث الآن» ويعيد تشغيل نفسه',
+    'تطبيق الأندرويد يكتشف التحديث الجديد داخل التطبيق ويُنزّله ويفتح شاشة التثبيت مباشرة دون تحميل يدوي',
+    'تشديد الحماية: HSTS و Cross-Origin-Opener-Policy وحماية أفضل للجلسات، وبصمات SHA-256 للملفات منشورة على صفحة التحميل',
+    'إصلاحات وتحسينات عامة',
+  ] },
   { version: '1.5.0', title: 'Chatly 1.5 — تحديث كبير', items: [
     'إصلاح فك التشفير على هذا الجهاز مع تشفير متعدد الأجهزة ومجموعات مشفرة طرفاً لطرف',
     'رد واقتباس، تفاعلات، تعديل، تثبيت، تحويل، بحث داخل المحادثة، اختيار إيموجي وملصقات',
@@ -40,8 +69,11 @@ export class AppController {
 
   @Get('version')
   version() {
+    const win = fileMeta('Chatly-Windows.exe', WINDOWS_VERSION, '/download/windows');
+    const apk = fileMeta('Chatly-Android.apk', ANDROID_VERSION, '/download/android', ANDROID_CODE);
     return {
-      version: APP_VERSION, android: '1.5', androidCode: 3, windows: '1.5.0',
+      version: APP_VERSION, android: ANDROID_VERSION, androidCode: ANDROID_CODE, windows: WINDOWS_VERSION,
+      files: { windows: win, android: apk },
       changelog: CHANGELOG,
       downloads: { android: '/download/android', windows: '/download/windows' },
     };

@@ -42,3 +42,11 @@
 - **Windows (EXE)**: المصدر في `desktop/` (Electron). البناء: `cd desktop && npm install && npm run build`، ثم انسخ `desktop/dist/Chatly-Windows.exe` إلى `apps/api/public/downloads/`.
 - **Android (APK)**: المصدر في `android/`. البناء عبر `android/build.ps1` (يحتاج Android SDK + JDK)، والنتيجة تُنسخ إلى `apps/api/public/downloads/Chatly-Android.apk`.
 - التطبيقان يفتحان الموقع المنشور (`https://chatly-xlun.onrender.com/app` افتراضياً)؛ لتغيير العنوان عدّل `DEFAULT_URL` في `desktop/main.js` و`START_URL` في `android/.../MainActivity.java` ثم أعد البناء.
+
+## التحديث التلقائي والإصدارات
+
+- عند إصدار نسخة جديدة ارفع الرقم في: `APP_VERSION` و`ANDROID_VERSION` و`WINDOWS_VERSION` و`ANDROID_CODE` في `apps/api/src/app.module.ts`، و`VERSION` في `index.html`، و`version` في `desktop/package.json` و`package-lock.json`، و`versionCode`/`versionName` في `android/AndroidManifest.xml`، و`ChatlyAndroid/...` في كود أندرويد، و`CACHE` في `sw.js`.
+- أعد بناء EXE وAPK وضعهما في `apps/api/public/downloads/` ضمن نفس الالتزام قبل النشر؛ لأن `/version` ينشر الحجم وSHA-256 للملفين، وتطبيق Windows يرفض أي ملف لا تطابق بصمته.
+- **تطبيق Windows**: يفحص `/version` تلقائياً عند الإقلاع وكل ساعتين (وكذلك من قائمة التطبيق أو شريط النظام)، ينزّل EXE في الخلفية داخل مجلد `updates` في بيانات التطبيق، يتحقق من SHA-256، ثم يثبّته بزر «تحديث الآن» أو تلقائياً عند الخروج. يجب أن يكون مجلد ملف EXE قابلاً للكتابة (نسخة portable).
+- **تطبيق Android**: يقارن `versionCode` مع `/version.files.android.code`؛ أبقِ `versionCode` تصاعدياً ووقّع كل نسخة بنفس `android/chatly-release.keystore`، وإلا يرفض النظام التثبيت فوق النسخة القديمة.
+- **شهادة Windows**: تحذير SmartScreen لا يختفي إلا بتوقيع EXE بشهادة توقيع كود موثوقة (OV/EV). عند توفّرها مرّر `CSC_LINK` و`CSC_KEY_PASSWORD` لـ electron-builder قبل `npm run build`؛ الشهادة الموقعة ذاتياً لا تزيل التحذير.

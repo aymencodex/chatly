@@ -37,10 +37,13 @@ export function harden(app: { use: (...a: any[]) => any; getHttpAdapter: () => a
       'X-Frame-Options': 'DENY',
       'Referrer-Policy': 'no-referrer',
       'Cross-Origin-Resource-Policy': 'same-origin',
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'X-Permitted-Cross-Domain-Policies': 'none',
+      'X-DNS-Prefetch-Control': 'off',
       'Permissions-Policy': 'camera=(self), microphone=(self), geolocation=()',
     });
     if (req.path.startsWith('/auth') || req.path.startsWith('/chat')) res.set('Cache-Control', 'no-store');
-    if (process.env.NODE_ENV === 'production') res.set('Strict-Transport-Security', 'max-age=31536000');
+    if (process.env.NODE_ENV === 'production') res.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
 
     // طلبات التغيير من موقع آخر مرفوضة
     const origin = req.headers.origin;

@@ -3,13 +3,21 @@ package com.chatly.app;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.DownloadManager;
+import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
@@ -27,9 +35,11 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.ProgressBar;
+import android.widget.Toast;
 
 import org.json.JSONObject;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -54,6 +64,10 @@ public class MainActivity extends Activity {
   private String pendingOpenUser;
   private String pendingOpenName;
   private boolean incomingCallLaunch;
+  // التحديث التلقائي داخل التطبيق
+  private long updateDownloadId = -1;
+  private String pendingUpdateUrl;
+  private BroadcastReceiver updateReceiver;
 
   @Override
   protected void onCreate(Bundle savedInstanceState) {
@@ -86,7 +100,7 @@ public class MainActivity extends Activity {
     s.setAllowFileAccess(false);
     s.setAllowContentAccess(false);
     s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
-    s.setUserAgentString(s.getUserAgentString() + " ChatlyAndroid/1.5");
+    s.setUserAgentString(s.getUserAgentString() + " ChatlyAndroid/1.5.1");
     if (Build.VERSION.SDK_INT >= 26) s.setSafeBrowsingEnabled(true);
     CookieManager.getInstance().setAcceptCookie(true);
     CookieManager.getInstance().setAcceptThirdPartyCookies(web, false);
@@ -245,6 +259,179 @@ public class MainActivity extends Activity {
           return null;
         }
       }
+    }
+
+    // رقم إصدار التطبيق المثبّت (versionCode) لمقارنته مع /version
+    @JavascriptInterface
+    public int versionCode() {
+      return currentVersionCode();
+    }
+
+    @JavascriptInterface
+    public String versionName() {
+      try {
+        PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+        return pi.versionName != null ? pi.versionName : "";
+      } catch (Exception e) {
+        return "";
+      }
+    }
+
+    // تنزيل تحديث APK داخل التطبيق ثم فتح شاشة التثبيت مباشرة
+    @JavascriptInterface
+    public void downloadUpdate(String url) {
+      runOnUiThread(() -> startUpdateDownload(url));
+    }
+  }
+
+  // ---------- التحديث التلقائي (APK) ----------
+
+  @SuppressWarnings("deprecation")
+  private int currentVersionCode() {
+    try {
+      PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+      if (Build.VERSION.SDK_INT >= 28) return (int) pi.getLongVersionCode();
+      return pi.versionCode;
+    } catch (Exception e) {
+      return 0;
+    }
+  }
+
+  private void toast(String text) {
+    try {
+      Toast.makeText(this, text, Toast.LENGTH_LONG).show();
+    } catch (Throwable ignored) {
+    }
+  }
+
+  @SuppressWarnings("deprecation")
+  private void startUpdateDownload(String url) {
+    if (url == null || url.isEmpty()) {
+      toast("رابط التحديث غير صالح");
+      return;
+    }
+    Uri uri;
+    try {
+      uri = Uri.parse(url);
+    } catch (Throwable t) {
+      toast("رابط التحديث غير صالح");
+      return;
+    }
+    String appHost = Uri.parse(START_URL).getHost();
+    if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null || appHost == null
+        || !uri.getHost().equalsIgnoreCase(appHost)) {
+      toast("رابط التحديث غير صالح");
+      return;
+    }
+    // أندرويد 8+: يلزم السماح لـ Chatly بتثبيت التطبيقات (يُطلب مرة واحدة)
+    if (Build.VERSION.SDK_INT >= 26) {
+      boolean canInstall = true;
+      try {
+        canInstall = getPackageManager().canRequestPackageInstalls();
+      } catch (Throwable ignored) {
+      }
+      if (!canInstall) {
+        pendingUpdateUrl = url;
+        toast("اسمح لـ Chatly بتثبيت التطبيقات ثم ارجع إلى التطبيق لإكمال التحديث");
+        try {
+          startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
+        } catch (Throwable t) {
+          pendingUpdateUrl = null;
+          toast("تعذر فتح إعدادات التثبيت");
+        }
+        return;
+      }
+    }
+    DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+    if (dm == null) {
+      toast("مدير التنزيل غير متوفر");
+      return;
+    }
+    try {
+      if (updateDownloadId != -1) {
+        try {
+          dm.remove(updateDownloadId);
+        } catch (Throwable ignored) {
+        }
+        updateDownloadId = -1;
+      }
+      File dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+      if (dir != null) {
+        File old = new File(dir, "Chatly-Android.apk");
+        if (old.exists()) {
+          try {
+            //noinspection ResultOfMethodCallIgnored
+            old.delete();
+          } catch (Throwable ignored) {
+          }
+        }
+      }
+      DownloadManager.Request req = new DownloadManager.Request(uri);
+      req.setTitle("تحديث Chatly");
+      req.setDescription("تنزيل أحدث إصدار من Chatly");
+      req.setMimeType("application/vnd.android.package-archive");
+      req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+      req.setDestinationInExternalFilesDir(this, Environment.DIRECTORY_DOWNLOADS, "Chatly-Android.apk");
+      updateDownloadId = dm.enqueue(req);
+      registerUpdateReceiver();
+    } catch (Throwable t) {
+      toast("تعذر بدء تنزيل التحديث");
+    }
+  }
+
+  private void registerUpdateReceiver() {
+    if (updateReceiver != null) return;
+    updateReceiver = new BroadcastReceiver() {
+      @Override
+      public void onReceive(Context context, Intent intent) {
+        try {
+          long id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1);
+          if (id == -1 || id != updateDownloadId) return;
+          installDownloadedUpdate(id);
+        } catch (Throwable ignored) {
+        }
+      }
+    };
+    try {
+      IntentFilter f = new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE);
+      if (Build.VERSION.SDK_INT >= 33) {
+        registerReceiver(updateReceiver, f, Context.RECEIVER_EXPORTED);
+      } else {
+        registerReceiver(updateReceiver, f);
+      }
+    } catch (Throwable t) {
+      updateReceiver = null;
+    }
+  }
+
+  private void installDownloadedUpdate(long id) {
+    DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+    if (dm == null) return;
+    boolean ok = false;
+    try (Cursor c = dm.query(new DownloadManager.Query().setFilterById(id))) {
+      if (c != null && c.moveToFirst()) {
+        int col = c.getColumnIndex(DownloadManager.COLUMN_STATUS);
+        ok = col >= 0 && c.getInt(col) == DownloadManager.STATUS_SUCCESSFUL;
+      }
+    } catch (Throwable ignored) {
+    }
+    if (!ok) {
+      toast("فشل تنزيل التحديث، حاول مرة أخرى");
+      return;
+    }
+    Uri apkUri = dm.getUriForDownloadedFile(id);
+    if (apkUri == null) {
+      toast("تعذر فتح ملف التحديث");
+      return;
+    }
+    try {
+      Intent i = new Intent(Intent.ACTION_VIEW);
+      i.setDataAndType(apkUri, "application/vnd.android.package-archive");
+      i.setClipData(ClipData.newRawUri("Chatly-Android.apk", apkUri));
+      i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+      startActivity(i);
+    } catch (Throwable t) {
+      toast("تعذر فتح شاشة التثبيت");
     }
   }
 
@@ -428,6 +615,21 @@ public class MainActivity extends Activity {
     ChatlyService.setVisible(true);
     ChatlyService.start(getApplicationContext());
     if (web != null) web.onResume();
+    // رجع المستخدم من إعدادات «تثبيت تطبيقات غير معروفة»: أكمل تنزيل التحديث
+    if (pendingUpdateUrl != null) {
+      boolean allowed = true;
+      if (Build.VERSION.SDK_INT >= 26) {
+        try {
+          allowed = getPackageManager().canRequestPackageInstalls();
+        } catch (Throwable ignored) {
+        }
+      }
+      if (allowed) {
+        final String u = pendingUpdateUrl;
+        pendingUpdateUrl = null;
+        ui.postDelayed(() -> startUpdateDownload(u), 350);
+      }
+    }
     ui.postDelayed(this::nudgePage, 400);
     ui.postDelayed(this::nudgePage, 1500);
   }
@@ -448,6 +650,13 @@ public class MainActivity extends Activity {
   @Override
   protected void onDestroy() {
     ui.removeCallbacksAndMessages(null);
+    if (updateReceiver != null) {
+      try {
+        unregisterReceiver(updateReceiver);
+      } catch (Throwable ignored) {
+      }
+      updateReceiver = null;
+    }
     if (web != null) {
       web.destroy();
       web = null;

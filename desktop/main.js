@@ -5,6 +5,11 @@
 const { app, BrowserWindow, shell, session, Menu, Tray, nativeImage, ipcMain, Notification, desktopCapturer } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const http = require('http');
+const https = require('https');
+const crypto = require('crypto');
+const { spawn } = require('child_process');
+const { pipeline } = require('stream');
 
 const DEFAULT_URL = process.env.CHATLY_URL || 'https://chatly-xlun.onrender.com/app';
 const OFFLINE = path.join(__dirname, 'offline.html');
@@ -13,6 +18,15 @@ let tray = null;
 let quitting = false;
 let ringTimer = null;
 let ringTitle = '';
+
+// ---------- التحديث التلقائي داخل التطبيق ----------
+let updateInfo = null; // { version, url, sha256, size }
+let updateFilePath = '';
+let installingUpdate = false;
+let updateChecking = false;
+let updateDownloading = false;
+let updateTimer = null;
+let updateState = { state: 'idle', current: app.getVersion(), version: null, percent: 0, error: null, size: 0 };
 
 function configDir() {
   if (process.env.PORTABLE_EXECUTABLE_DIR) return process.env.PORTABLE_EXECUTABLE_DIR;
@@ -46,6 +60,8 @@ function buildMenu() {
         { label: 'الحجم الطبيعي', role: 'resetZoom' },
         { type: 'separator' },
         { label: 'ملء الشاشة', role: 'togglefullscreen' },
+        { type: 'separator' },
+        { label: 'التحقق من التحديثات', click: () => checkForUpdates(true) },
         { type: 'separator' },
         { label: 'خروج', role: 'quit' },
       ],
@@ -132,7 +148,260 @@ function createWindow() {
     loadOffline(validatedURL, `${desc} (${code})`);
   });
 
+  wc.on('did-finish-load', () => {
+    try {
+      wc.send('chatly:update', updateState);
+    } catch {}
+  });
+
   win.loadURL(serverUrl());
+}
+
+// ---------- محرك التحديث التلقائي: فحص /version ثم تنزيل EXE والتحقق من SHA-256 وتثبيته ----------
+
+function compareVersions(a, b) {
+  const x = String(a || '').split('.').map((n) => parseInt(n, 10) || 0);
+  const y = String(b || '').split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0);
+  }
+  return 0;
+}
+
+function sendUpdateState(patch) {
+  updateState = { ...updateState, ...patch, current: app.getVersion() };
+  try {
+    if (win && !win.isDestroyed() && win.webContents && !win.webContents.isDestroyed()) {
+      win.webContents.send('chatly:update', updateState);
+    }
+  } catch {}
+}
+
+function updateDir() {
+  const dir = path.join(app.getPath('userData'), 'updates');
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch {}
+  return dir;
+}
+
+function sha256File(file) {
+  return new Promise((resolve, reject) => {
+    const h = crypto.createHash('sha256');
+    const s = fs.createReadStream(file);
+    s.on('error', reject);
+    s.on('data', (d) => h.update(d));
+    s.on('end', () => resolve(h.digest('hex')));
+  });
+}
+
+// يسمح فقط بـ HTTPS (أو localhost للاختبار) ويتابع التحويلات
+function requestStream(url, redirects = 0) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try {
+      u = new URL(url);
+    } catch {
+      return reject(new Error('bad-url'));
+    }
+    const httpsOk = u.protocol === 'https:';
+    const localOk = u.protocol === 'http:' && /^(127\.0\.0\.1|localhost)$/i.test(u.hostname);
+    if (!httpsOk && !localOk) return reject(new Error('insecure-url'));
+    const mod = u.protocol === 'https:' ? https : http;
+    const req = mod.get(u, { headers: { 'User-Agent': 'ChatlyDesktop/' + app.getVersion() } }, (res) => {
+      if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirects < 5) {
+        res.resume();
+        const next = new URL(res.headers.location, u).toString();
+        requestStream(next, redirects + 1).then(resolve, reject);
+        return;
+      }
+      if (res.statusCode !== 200) {
+        res.resume();
+        return reject(new Error('http-' + res.statusCode));
+      }
+      resolve(res);
+    });
+    req.setTimeout(45000, () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+  });
+}
+
+function notifyUpdateReady(version) {
+  try {
+    if (!Notification.isSupported()) return;
+    const n = new Notification({
+      title: 'Chatly',
+      body: 'اكتمل تنزيل التحديث ' + version + ' — افتح التطبيق واضغط «تحديث الآن»',
+      icon: path.join(__dirname, 'icon.ico'),
+    });
+    n.on('click', () => showWindow());
+    n.show();
+  } catch {}
+}
+
+async function checkForUpdates(manual = false) {
+  if (!app.isPackaged) {
+    sendUpdateState({ state: 'error', error: 'not-packaged', version: null });
+    return;
+  }
+  if (installingUpdate || ['downloading', 'verifying', 'installing'].includes(updateState.state)) return;
+  if (updateState.state === 'ready') {
+    if (manual) sendUpdateState({ state: 'ready' });
+    return;
+  }
+  if (updateChecking) return;
+  updateChecking = true;
+  updateInfo = null;
+  updateFilePath = '';
+  try {
+    const origin = new URL(serverUrl()).origin;
+    if (!/^https:\/\//i.test(origin)) throw new Error('insecure-url');
+    const res = await fetch(origin + '/version?t=' + Date.now(), {
+      cache: 'no-store',
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) throw new Error('http-' + res.status);
+    const data = await res.json();
+    const info = (data.files && data.files.windows) || {};
+    const remoteVersion = info.version || data.windows || data.version;
+    if (!remoteVersion || compareVersions(remoteVersion, app.getVersion()) <= 0) {
+      updateInfo = null;
+      updateFilePath = '';
+      sendUpdateState({ state: 'uptodate', version: null, percent: 0, error: null, size: 0 });
+      return;
+    }
+    const url = new URL(info.url || '/download/windows', origin).toString();
+    // التحديث يجب أن يأتي من نفس خادم Chatly عبر HTTPS فقط
+    if (!/^https:\/\//i.test(url) || new URL(url).origin !== origin || !info.sha256) throw new Error('insecure-update');
+    updateInfo = {
+      version: remoteVersion,
+      url,
+      sha256: String(info.sha256),
+      size: Number(info.size) || 0,
+    };
+    sendUpdateState({ state: 'available', version: remoteVersion, percent: 0, error: null, size: updateInfo.size });
+    // التنزيل يبدأ تلقائياً دون أن يضطر المستخدم لتحميل أي شيء يدوياً
+    await downloadUpdate();
+  } catch (e) {
+    sendUpdateState({ state: 'error', error: String((e && e.message) || e), version: null });
+  } finally {
+    updateChecking = false;
+  }
+}
+
+async function downloadUpdate() {
+  if (!updateInfo || updateDownloading) return;
+  updateDownloading = true;
+  const { version, url, sha256, size } = updateInfo;
+  const dir = updateDir();
+  const dest = path.join(dir, 'Chatly-Windows-' + version.replace(/[^0-9A-Za-z._-]/g, '') + '.exe');
+  try {
+    // ملف سبق تنزيله والتحقق من بصمته
+    if (fs.existsSync(dest) && (await sha256File(dest)) === sha256.toLowerCase()) {
+      updateFilePath = dest;
+      sendUpdateState({ state: 'ready', version, percent: 100, error: null });
+      return;
+    }
+    const part = dest + '.part';
+    try {
+      fs.unlinkSync(part);
+    } catch {}
+    sendUpdateState({ state: 'downloading', version, percent: 0, error: null, size });
+    const res = await requestStream(url);
+    const total = Number(res.headers['content-length']) || size || 0;
+    let received = 0;
+    let lastSent = 0;
+    await new Promise((resolve, reject) => {
+      const out = fs.createWriteStream(part);
+      res.on('data', (chunk) => {
+        received += chunk.length;
+        const pct = total ? Math.min(99, Math.floor((received / total) * 100)) : 0;
+        const now = Date.now();
+        if (now - lastSent > 200) {
+          lastSent = now;
+          sendUpdateState({ state: 'downloading', version, percent: pct });
+        }
+      });
+      pipeline(res, out, (err) => (err ? reject(err) : resolve()));
+    });
+    sendUpdateState({ state: 'verifying', version, percent: 100 });
+    const gotHash = await sha256File(part);
+    const gotSize = fs.statSync(part).size;
+    if (gotHash !== sha256.toLowerCase() || (size && gotSize !== size)) {
+      try {
+        fs.unlinkSync(part);
+      } catch {}
+      throw new Error('checksum-mismatch');
+    }
+    try {
+      fs.unlinkSync(dest);
+    } catch {}
+    fs.renameSync(part, dest);
+    updateFilePath = dest;
+    sendUpdateState({ state: 'ready', version, percent: 100, error: null });
+    notifyUpdateReady(version);
+  } catch (e) {
+    sendUpdateState({ state: 'error', error: String((e && e.message) || e), version, percent: 0 });
+  } finally {
+    updateDownloading = false;
+  }
+}
+
+function psQuote(s) {
+  return "'" + String(s).replace(/'/g, "''") + "'";
+}
+
+// PowerShell مساعد ينتظر خروج التطبيق ثم يستبدل ملف EXE بالنسخة الجديدة ويعيد تشغيله
+function spawnUpdateHelper(relaunch) {
+  if (!updateFilePath || !fs.existsSync(updateFilePath) || !app.isPackaged) return false;
+  try {
+    const log = path.join(updateDir(), 'update.log');
+    // في نسخة portable يعمل التطبيق من مجلد مؤقت، لذا يجب استبدال ملف EXE الأصلي نفسه
+    const targetExe = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath;
+    const lines = [
+      "$ErrorActionPreference = 'SilentlyContinue'",
+      'Start-Sleep -Milliseconds 300',
+      '$p = Get-Process -Id ' + process.pid + ' -ErrorAction SilentlyContinue',
+      'if ($p) { try { $p.WaitForExit(60000) | Out-Null } catch {} }',
+      'Start-Sleep -Milliseconds 900',
+      '$src = ' + psQuote(updateFilePath),
+      '$dst = ' + psQuote(targetExe),
+      '$log = ' + psQuote(log),
+      '$ok = $false',
+      'for ($i = 0; $i -lt 120; $i++) {',
+      '  if (-not (Test-Path -LiteralPath $src)) { break }',
+      '  try { Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop; $ok = $true; break } catch { Start-Sleep -Milliseconds 500 }',
+      '}',
+      "if ($ok) { Add-Content -LiteralPath $log -Value ((Get-Date -Format o) + ' updated to " + String((updateInfo && updateInfo.version) || 'new').replace(/[^0-9A-Za-z._-]/g, '') + "'); Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue }",
+      "else { Add-Content -LiteralPath $log -Value ((Get-Date -Format o) + ' copy failed')" + (relaunch ? '; Start-Process -FilePath $src' : '') + ' }',
+      relaunch ? 'if ($ok) { Start-Process -FilePath $dst }' : '',
+    ].filter(Boolean);
+    const encoded = Buffer.from(lines.join('\n'), 'utf16le').toString('base64');
+    const child = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+      { detached: true, stdio: 'ignore', windowsHide: true },
+    );
+    child.on('error', () => {});
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function installUpdateNow() {
+  if (installingUpdate || updateState.state !== 'ready' || !updateFilePath) return;
+  installingUpdate = true;
+  sendUpdateState({ state: 'installing' });
+  const started = spawnUpdateHelper(true);
+  if (!started) {
+    installingUpdate = false;
+    sendUpdateState({ state: 'error', version: updateInfo && updateInfo.version, error: 'helper-failed' });
+    return;
+  }
+  quitting = true;
+  setTimeout(() => app.quit(), 450);
 }
 
 const gotLock = app.requestSingleInstanceLock();
@@ -171,8 +440,33 @@ if (!gotLock) {
     } catch {}
   });
 
+  // التحديث التلقائي: حالة التحديث، فحص يدوي، إعادة تنزيل، تثبيت الآن
+  ipcMain.on('chatly:update-state', (event) => {
+    event.returnValue = updateState;
+  });
+  ipcMain.on('chatly:update-check', () => {
+    checkForUpdates(true);
+  });
+  ipcMain.on('chatly:update-download', () => {
+    if (installingUpdate || ['downloading', 'verifying', 'installing'].includes(updateState.state)) return;
+    if (updateState.state === 'ready') {
+      sendUpdateState({ state: 'ready' });
+      return;
+    }
+    if (updateInfo) downloadUpdate();
+    else checkForUpdates(true);
+  });
+  ipcMain.on('chatly:update-install', () => {
+    installUpdateNow();
+  });
+
   app.on('before-quit', () => {
     quitting = true;
+    // لو نزّل المستخدم التحديث ثم خرج من التطبيق: يُستبدل الملف ويشتغل الإصدار الجديد في المرة القادمة
+    if (!installingUpdate && updateState.state === 'ready' && updateFilePath && fs.existsSync(updateFilePath)) {
+      installingUpdate = true;
+      spawnUpdateHelper(false);
+    }
   });
 
   app.whenReady().then(() => {
@@ -198,6 +492,10 @@ if (!gotLock) {
 
     createWindow();
     createTray();
+
+    // فحص التحديث تلقائياً عند الإقلاع وكل ساعتين
+    setTimeout(() => checkForUpdates(false), 4000);
+    updateTimer = setInterval(() => checkForUpdates(false), 2 * 60 * 60 * 1000);
 
     app.on('activate', () => {
       showWindow();
@@ -275,6 +573,7 @@ function createTray() {
     tray.setToolTip('Chatly — الإشعارات والمكالمات شغالة في الخلفية');
     tray.setContextMenu(Menu.buildFromTemplate([
       { label: 'فتح Chatly', click: () => showWindow() },
+      { label: 'التحقق من التحديثات', click: () => { showWindow(); checkForUpdates(true); } },
       { type: 'separator' },
       { label: 'خروج', click: () => { quitting = true; app.quit(); } },
     ]));

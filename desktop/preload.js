@@ -1,11 +1,20 @@
 // جسر آمن بين صفحة Chatly (المستضافة) وتطبيق سطح المكتب
-// يتيح إظهار النافذة عند الضغط على إشعار النظام، ورنين المكالمات الواردة.
+// يتيح إظهار النافذة عند الضغط على إشعار النظام، رنين المكالمات، وتحديث التطبيق تلقائياً.
 const { contextBridge, ipcRenderer } = require('electron');
 
 let version = '';
 try {
   version = ipcRenderer.sendSync('chatly:version');
 } catch {}
+
+const updateListeners = [];
+ipcRenderer.on('chatly:update', (_event, state) => {
+  for (const cb of updateListeners) {
+    try {
+      cb(state);
+    } catch {}
+  }
+});
 
 contextBridge.exposeInMainWorld('chatlyDesktop', {
   version: String(version || ''),
@@ -24,6 +33,37 @@ contextBridge.exposeInMainWorld('chatlyDesktop', {
   ring: (on, name) => {
     try {
       ipcRenderer.send('chatly:ring', !!on, String(name || ''));
+    } catch {}
+  },
+  // التحديث التلقائي داخل التطبيق
+  updateState: () => {
+    try {
+      return ipcRenderer.sendSync('chatly:update-state');
+    } catch {
+      return null;
+    }
+  },
+  checkUpdate: () => {
+    try {
+      ipcRenderer.send('chatly:update-check');
+    } catch {}
+  },
+  downloadUpdate: () => {
+    try {
+      ipcRenderer.send('chatly:update-download');
+    } catch {}
+  },
+  installUpdate: () => {
+    try {
+      ipcRenderer.send('chatly:update-install');
+    } catch {}
+  },
+  onUpdate: (cb) => {
+    if (typeof cb !== 'function') return;
+    updateListeners.push(cb);
+    try {
+      const state = ipcRenderer.sendSync('chatly:update-state');
+      if (state) cb(state);
     } catch {}
   },
 });

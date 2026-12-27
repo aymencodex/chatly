@@ -61,7 +61,7 @@ dialog.view{width:auto;max-width:96vw;max-height:96vh}.view img{max-width:88vw;m
 #replyBar b,#pinBar b{color:var(--accent);font-size:12px}
 #emojiPop{position:fixed;z-index:13;width:min(330px,92vw);max-height:300px;overflow:auto;padding:10px;border-radius:18px;background:var(--strong);border:1px solid var(--line);box-shadow:0 16px 50px #0008;backdrop-filter:blur(20px)}#emojiPop .egrid{display:grid;grid-template-columns:repeat(8,1fr);gap:2px}#emojiPop .egrid button{padding:5px 0;font-size:21px;border:none;background:none;box-shadow:none}#emojiPop .sgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:6px}#emojiPop .sgrid button{font-size:38px;padding:4px 0;border:none;background:var(--soft);box-shadow:none}
 #lock{position:fixed;inset:0;z-index:70;background:rgba(8,12,22,.9);backdrop-filter:blur(22px);display:grid;place-items:center;padding:20px}#lock .card{max-width:360px;text-align:center;align-items:center}#lock input{text-align:center;font-size:24px;letter-spacing:8px;max-width:220px}#lock .shake{animation:shake .35s}@keyframes shake{25%{transform:translateX(-8px)}75%{transform:translateX(8px)}}
-#update{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:45;max-width:min(92vw,620px);width:max-content;padding:10px 14px;border-radius:18px;background:var(--strong);border:1px solid var(--accent);box-shadow:0 12px 40px #0007;display:flex;align-items:center;gap:10px;flex-wrap:wrap;backdrop-filter:blur(18px)}
+#update{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:45;max-width:min(92vw,620px);width:max-content;padding:10px 14px;border-radius:18px;background:var(--strong);border:1px solid var(--accent);box-shadow:0 12px 40px #0007;display:flex;align-items:center;gap:10px;flex-wrap:wrap;backdrop-filter:blur(18px)}#update progress.up-prog{width:110px;height:8px;accent-color:var(--accent)}#update b{white-space:nowrap}
 .tabs{display:flex;gap:6px;flex-wrap:wrap}.swatch{width:30px;height:30px;border-radius:50%;padding:0}.gav{width:64px;height:64px;font-size:24px}
 #call .round.share-on{background:var(--accent);color:#fff}
 @media(max-width:860px){nav button{width:42px;height:42px;padding:0}nav{gap:3px;padding:5px}.menu{font-size:13px}}
@@ -337,6 +337,14 @@ later|لاحقاً|Later|Plus tard
 reload|تحديث الآن|Update now|Mettre à jour
 checkUpdate|التحقق من التحديثات|Check for updates|Vérifier les mises à jour
 upToDate|أنت تستعمل أحدث إصدار|You are up to date|Vous êtes à jour
+updating|جارٍ تنزيل التحديث|Downloading update|Téléchargement de la mise à jour
+updateReady|التحديث جاهز للتثبيت|Update ready to install|Mise à jour prête à installer
+updateNow|تحديث الآن|Update now|Mettre à jour maintenant
+updateInstalling|جارٍ إعادة التشغيل للتحديث|Restarting to update|Redémarrage pour la mise à jour
+updateFailed|تعذر التحديث، أعد المحاولة|Update failed, tap to retry|Échec de la mise à jour, réessayer
+downloadingUpdate|جارٍ تنزيل التحديث...|Downloading update...|Téléchargement de la mise à jour...
+legacyUpdate|يتوفر تحديث 1.5.1 — ثبّته مرة أخيرة لتفعيل التحديث التلقائي|Update 1.5.1 is available — install it one last time to enable automatic updates|La version 1.5.1 est disponible — installez-la une dernière fois pour activer les mises à jour automatiques
+downloadNow|تحميل الآن|Download now|Télécharger
 الحد الأقصى 20 رسالة مثبتة||Pinned message limit is 20|Limite : 20 messages épinglés
 الرسالة المرجعية غير موجودة||The replied-to message was not found|Message cité introuvable
 تعذر تفريغ الصوت الآن||Could not transcribe audio now|Transcription impossible
@@ -388,7 +396,7 @@ const signUp=()=>page('create',form([['name'],['username'],['email','email'],['p
 const forgot=()=>page('forgot',form([['email','email']],'next',async v=>{await api('/auth/password/forgot',v);
   page('newPassword',form([['code'],['password','password'],['confirm','password']],'next',async w=>{same(w);await api('/auth/password/reset',{...w,email:v.email});toast(t('done'));signIn()}))}),btn(t('login'),signIn,'link'));
 let me,peer='',chats=[],rel=[],shown=new Map(),typingUntil=0,lastTyping=0,prefsMap=new Map(),loadedMsgs=new Map(),decrypted=new Map(),replyTo=null,pinMsg=null,currentTtl=0,groupMembers=[],archivedOpen=false,outbox=[],locked=false,lastActive=Date.now(),hiddenAt=0,groupAvatars={};
-const VERSION='1.5.0';
+const VERSION='1.5.1';
 function sheet(title,...body){dlg.replaceChildren(el('div','col',el('b','',t(title)),...body,btn(t('close'),()=>dlg.close())));if(!dlg.open)dlg.showModal()}
 const ask=(title,fields,path,after)=>sheet(title,form(fields,'next',async v=>{await api(path,v);await(after?after(v):(dlg.close(),toast(t('done'))))}));
 let version=Date.now();
@@ -1152,7 +1160,59 @@ function cmpVer(a,b){const x=String(a).split('.').map(Number),y=String(b).split(
 function changelogSheet(log){
   sheet('whatsNew',...((log||[]).map(c=>{const col=el('div','col',el('b','',c.title||c.version));for(const i of c.items||[])col.append(el('div','dim','• '+i));return col})));
 }
+let deskState=null,deskManual=false;
+function updateBar(build){$('update')?.remove();const bar=el('div');bar.id='update';build(bar);document.body.append(bar)}
+// تحديث تطبيق Windows: يُنزَّل في الخلفية ويتحقق من SHA-256 ثم يُثبَّت بضغطة واحدة
+function showDesktopUpdate(s){
+  if(!s)return;const prev=deskState?.state;deskState=s;
+  if(s.state==='installing'&&prev!=='installing'){updateBar(b=>b.append(el('b','',t('updateInstalling')+' · '+(s.version||''))));return}
+  if(s.state==='idle')return;
+  if(s.state==='uptodate'||s.state==='error'){
+    const manual=deskManual;deskManual=false;
+    if(manual)toast(s.state==='uptodate'?t('upToDate'):t('updateFailed'));
+    if(s.state==='uptodate'||(!s.version&&!manual)){$('update')?.remove();return}
+    updateBar(b=>b.append(el('b','',t('updateFailed')+(s.version?' · '+s.version:'')),btn(t('retry'),()=>DESK?.downloadUpdate?.()||DESK?.checkUpdate?.())));
+    return;
+  }
+  deskManual=false;
+  if(s.state==='available'||s.state==='downloading'){
+    const pct=Math.max(0,Math.min(100,Math.round(s.percent||0)));
+    updateBar(b=>{const p=el('progress','up-prog');p.max=100;p.value=pct;b.append(el('b','',t('updating')+' · '+s.version),p,el('span','dim',pct+'%'))});
+    return;
+  }
+  if(s.state==='verifying'){
+    updateBar(b=>b.append(el('b','',t('updating')+' · '+s.version),el('span','dim','SHA-256')));
+    return;
+  }
+  if(s.state==='ready'){
+    updateBar(b=>{
+      b.append(el('b','',t('updateReady')+' · '+s.version));
+      if(remoteVersion?.changelog)b.append(btn(t('whatsNew'),()=>changelogSheet(remoteVersion.changelog)));
+      b.append(btn(t('updateNow'),()=>{try{DESK?.installUpdate?.()}catch{}},'primary'));
+    });
+  }
+}
+function showAndroidUpdate(v){
+  const info=v.files.android;if(!info)return;
+  let busy=false;
+  const build=()=>updateBar(b=>{
+    b.append(el('b','',t('updateAvail')+' · '+info.version),btn(t('whatsNew'),()=>changelogSheet(v.changelog)));
+    if(busy)b.append(el('span','dim',t('downloadingUpdate')));
+    else b.append(btn(t('updateNow'),()=>{try{busy=true;AND.downloadUpdate(new URL(info.url,location.origin).href);toast(t('downloadingUpdate'));build()}catch(e){busy=false;fail(e)}},'primary'));
+    b.append(btn('×',()=>$('update')?.remove()));
+  });
+  build();
+}
+// نسخ 1.5.0 وأقدم لا تملك محرك التحديث الذاتي: نطلب من المستخدم تثبيت 1.5.1 مرة أخيرة فقط
+function showLegacyUpdate(kind){
+  const url=kind==='android'?'/download/android':'/download/windows';
+  updateBar(b=>b.append(el('b','',t('legacyUpdate')),
+    btn(t('downloadNow'),()=>{try{if(kind==='android')location.href=url;else window.open(new URL(url,location.origin).href,'_blank','noopener')}catch{}},'primary'),
+    btn('×',()=>$('update')?.remove())));
+}
 function showUpdate(v){
+  if(DESK?.onUpdate)return;
+  if(AND&&typeof AND.versionCode==='function'&&v.files?.android&&v.files.android.code>AND.versionCode()){showAndroidUpdate(v);return}
   $('update')?.remove();const bar=el('div');bar.id='update';
   bar.append(el('b','',t('updateAvail')+' · '+v.version),btn(t('whatsNew'),()=>changelogSheet(v.changelog)),
     btn(t('reload'),async()=>{try{const regs=await navigator.serviceWorker?.getRegistrations?.()||[];await Promise.all(regs.map(r=>r.update()))}catch{}location.reload()},'primary'),
@@ -1160,8 +1220,10 @@ function showUpdate(v){
   document.body.append(bar);
 }
 async function checkUpdate(silent){
+  if(DESK?.onUpdate){if(!silent)deskManual=true;api('/version').then(v=>remoteVersion=v).catch(()=>{});try{DESK.checkUpdate()}catch{}return}
   try{
     const v=await api('/version');remoteVersion=v;
+    if(AND&&typeof AND.versionCode==='function'&&v.files?.android&&v.files.android.code>AND.versionCode()){showAndroidUpdate(v);if(!silent)toast(t('updateAvail'));return}
     if(cmpVer(v.version,VERSION)>0){showUpdate(v);if(!silent)toast(t('updateAvail'))}
     else if(!silent)toast(t('upToDate'));
   }catch{if(!silent)toast(t('error'))}
@@ -1288,5 +1350,8 @@ addEventListener('online',()=>{flushOutbox();if(!ws||ws.readyState>1)connect()})
 document.querySelectorAll('[data-ic]').forEach(b=>{b.append(icon(b.dataset.ic));if(b.dataset.i){b.title=t(b.dataset.i);b.setAttribute('aria-label',b.title)}});
 $('search').placeholder=t('search');$('text').placeholder=t('message');$('empty').textContent=t('pick');
 setInterval(()=>checkUpdate(true),30*60*1000);
+if(DESK?.onUpdate){try{DESK.onUpdate(showDesktopUpdate)}catch{}}
+if(DESK&&!DESK.onUpdate)showLegacyUpdate('windows');
+if(AND&&typeof AND.versionCode!=='function')showLegacyUpdate('android');
 boot();
 </script>
