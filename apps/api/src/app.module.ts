@@ -20,6 +20,41 @@ export class AppController {
     };
   }
 
+  // تشخيص البريد: يتحقق من صلاحية مفتاح Brevo ومن أن بريد المرسل مُفعّل، دون كشف أي مفاتيح
+  @Get('health/mail')
+  async mailCheck() {
+    const key = (process.env.BREVO_API_KEY ?? '').trim();
+    const from = (process.env.MAIL_FROM ?? '').trim();
+    const out: Record<string, unknown> = {
+      configured: !!(key && from),
+      keyLooksLikeApiKey: /^xkeysib-[A-Za-z0-9_-]+$/.test(key),
+      keyPrefix: key ? key.slice(0, 9) : null,
+      fromMasked: from.includes('@') ? from.replace(/^(.).*(@.*)$/, '$1***$2') : '(not an email)',
+      fromHasSpaces: /\s/.test(from),
+    };
+    if (!key || !from) return out;
+    try {
+      const headers = { 'api-key': key, Accept: 'application/json' };
+      const a = await fetch('https://api.brevo.com/v3/account', { headers, signal: AbortSignal.timeout(15000) });
+      const aj: any = await a.json().catch(() => null);
+      out.accountStatus = a.status;
+      if (!a.ok) out.accountMessage = aj?.message ?? aj?.error ?? 'unknown';
+      const s = await fetch('https://api.brevo.com/v3/senders', { headers, signal: AbortSignal.timeout(15000) });
+      const sj: any = await s.json().catch(() => null);
+      out.sendersStatus = s.status;
+      if (!s.ok) out.sendersMessage = sj?.message ?? sj?.error ?? 'unknown';
+      else {
+        const senders: any[] = Array.isArray(sj?.senders) ? sj.senders : [];
+        const match = senders.find((x) => String(x?.email ?? '').toLowerCase() === from.toLowerCase());
+        out.sendersCount = senders.length;
+        out.senderVerified = !!match && !!match.active;
+      }
+    } catch (e: any) {
+      out.error = String(e?.message ?? e).slice(0, 200);
+    }
+    return out;
+  }
+
   // الصفحة التعريفية: تسجيل الدخول + أزرار التحميل
   @Get()
   landing(@Res() res: Response) {
