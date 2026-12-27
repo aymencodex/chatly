@@ -2,14 +2,22 @@ package com.chatly.app;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.provider.Settings;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -19,12 +27,16 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.ProgressBar;
+
+import org.json.JSONObject;
+
 import java.util.ArrayList;
 import java.util.List;
 
 /**
  * غلاف أندرويد خفيف لـ Chatly: يعرض الموقع المنشور داخل WebView
  * ويدعم رفع الملفات، الميكروفون/الكاميرا (الرسائل الصوتية والمكالمات)، والتنزيلات.
+ * إضافة: خدمة خلفية تُبقي الإشعارات والمكالمات شغالة حتى بعد الخروج من التطبيق.
  */
 public class MainActivity extends Activity {
   // عنوان الموقع المنشور (غيّره هنا أو في build.ps1 عبر -StartUrl ثم أعد البناء)
@@ -32,15 +44,22 @@ public class MainActivity extends Activity {
 
   private static final int FILE_CHOOSER = 1001;
   private static final int PERMISSION_REQUEST = 1002;
+  private static final int NOTIFICATION_PERMISSION_REQUEST = 1003;
 
   private WebView web;
   private ProgressBar progress;
   private ValueCallback<Uri[]> filePathCallback;
   private PermissionRequest pendingPermission;
+  private final Handler ui = new Handler(Looper.getMainLooper());
+  private String pendingOpenUser;
+  private String pendingOpenName;
+  private boolean incomingCallLaunch;
 
   @Override
   protected void onCreate(Bundle savedInstanceState) {
     super.onCreate(savedInstanceState);
+    ChatlyService.start(getApplicationContext());
+    handleLaunchIntent(getIntent());
 
     FrameLayout root = new FrameLayout(this);
     root.setBackgroundColor(Color.parseColor("#0b0f19"));
@@ -67,10 +86,12 @@ public class MainActivity extends Activity {
     s.setAllowFileAccess(false);
     s.setAllowContentAccess(false);
     s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
-    s.setUserAgentString(s.getUserAgentString() + " ChatlyAndroid/1.3");
+    s.setUserAgentString(s.getUserAgentString() + " ChatlyAndroid/1.4");
     if (Build.VERSION.SDK_INT >= 26) s.setSafeBrowsingEnabled(true);
     CookieManager.getInstance().setAcceptCookie(true);
     CookieManager.getInstance().setAcceptThirdPartyCookies(web, false);
+
+    web.addJavascriptInterface(new Bridge(), "ChatlyNative");
 
     web.setWebViewClient(new WebViewClient() {
       @Override
@@ -84,6 +105,12 @@ public class MainActivity extends Activity {
         if (sameHost && !download) return false;
         openExternal(uri);
         return true;
+      }
+
+      @Override
+      public void onPageFinished(WebView view, String url) {
+        ui.postDelayed(MainActivity.this::nudgePage, 300);
+        ui.postDelayed(MainActivity.this::nudgePage, 1500);
       }
     });
 
@@ -143,6 +170,12 @@ public class MainActivity extends Activity {
     } else {
       web.loadUrl(START_URL);
     }
+
+    askNotificationPermission();
+    maybeAskBattery();
+    if (incomingCallLaunch) {
+      ui.postDelayed(() -> setCallScreenFlags(false), 70000);
+    }
   }
 
   private int dp(int value) {
@@ -155,6 +188,172 @@ public class MainActivity extends Activity {
     } catch (Exception ignored) {
     }
   }
+
+  // ---------- الجسر بين صفحة الويب والتطبيق ----------
+
+  public class Bridge {
+    @JavascriptInterface
+    public void ready() {
+      try {
+        ChatlyService.kick(MainActivity.this);
+      } catch (Throwable ignored) {
+      }
+      ui.post(() -> {
+        nudgePage();
+        ui.postDelayed(MainActivity.this::nudgePage, 700);
+      });
+    }
+
+    @JavascriptInterface
+    public void kick() {
+      try {
+        ChatlyService.kick(MainActivity.this);
+      } catch (Throwable ignored) {
+      }
+    }
+
+    @JavascriptInterface
+    public String takePendingCall() {
+      return ChatlyService.takePendingCall();
+    }
+
+    @JavascriptInterface
+    public void callShown() {
+      ChatlyService.onCallShown();
+    }
+
+    @JavascriptInterface
+    public void callEnded() {
+      ChatlyService.onCallEnded();
+      runOnUiThread(() -> setCallScreenFlags(false));
+    }
+
+    @JavascriptInterface
+    public String takePendingChat() {
+      synchronized (MainActivity.this) {
+        if (pendingOpenUser == null) return null;
+        String u = pendingOpenUser;
+        String n = pendingOpenName;
+        pendingOpenUser = null;
+        pendingOpenName = null;
+        try {
+          JSONObject o = new JSONObject();
+          o.put("username", u);
+          o.put("name", n != null ? n : u);
+          return o.toString();
+        } catch (Exception e) {
+          return null;
+        }
+      }
+    }
+  }
+
+  private void nudgePage() {
+    WebView w = web;
+    if (w == null) return;
+    try {
+      w.evaluateJavascript("window.__chatlyNativeResume&&window.__chatlyNativeResume()", null);
+    } catch (Throwable ignored) {
+    }
+  }
+
+  // ---------- التنبيهات/المكالمات القادمة من الإشعار ----------
+
+  private void handleLaunchIntent(Intent intent) {
+    if (intent == null) return;
+    String u = intent.getStringExtra("openChat");
+    String n = intent.getStringExtra("openName");
+    if (u != null && !u.isEmpty()) {
+      synchronized (this) {
+        pendingOpenUser = u;
+        pendingOpenName = n != null ? n : u;
+      }
+    }
+    if (intent.getBooleanExtra("incomingCall", false)) {
+      incomingCallLaunch = true;
+      setCallScreenFlags(true);
+    }
+    intent.removeExtra("openChat");
+    intent.removeExtra("openName");
+    intent.removeExtra("incomingCall");
+  }
+
+  private void setCallScreenFlags(boolean on) {
+    try {
+      if (on) {
+        if (Build.VERSION.SDK_INT >= 27) {
+          setShowWhenLocked(true);
+          setTurnScreenOn(true);
+        }
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+            | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+      } else {
+        if (Build.VERSION.SDK_INT >= 27) {
+          setShowWhenLocked(false);
+          setTurnScreenOn(false);
+        }
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+            | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+      }
+    } catch (Throwable ignored) {
+    }
+  }
+
+  @Override
+  protected void onNewIntent(Intent intent) {
+    super.onNewIntent(intent);
+    setIntent(intent);
+    handleLaunchIntent(intent);
+    ui.postDelayed(this::nudgePage, 300);
+    ui.postDelayed(this::nudgePage, 1200);
+  }
+
+  // ---------- طلب الصلاحيات ----------
+
+  private void askNotificationPermission() {
+    if (Build.VERSION.SDK_INT >= 33) {
+      if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+        try {
+          requestPermissions(new String[] { Manifest.permission.POST_NOTIFICATIONS }, NOTIFICATION_PERMISSION_REQUEST);
+        } catch (Throwable ignored) {
+        }
+      }
+    }
+  }
+
+  private void maybeAskBattery() {
+    if (Build.VERSION.SDK_INT < 23) return;
+    try {
+      PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+      if (pm == null || pm.isIgnoringBatteryOptimizations(getPackageName())) return;
+      SharedPreferences sp = getSharedPreferences("chatly_bg", MODE_PRIVATE);
+      if (sp.getBoolean("battery_asked", false)) return;
+      sp.edit().putBoolean("battery_asked", true).apply();
+      new AlertDialog.Builder(this)
+          .setTitle("باش تبقى الإشعارات والمكالمات شغالة")
+          .setMessage("خلي Chatly يخدم في الخلفية حتى بعد ما تخرج من التطبيق: اختر «سماح» في النافذة التالية.")
+          .setPositiveButton("سماح", (d, w) -> openBatterySettings())
+          .setNegativeButton("لاحقاً", null)
+          .show();
+    } catch (Throwable ignored) {
+    }
+  }
+
+  private void openBatterySettings() {
+    try {
+      Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName()));
+      startActivity(i);
+    } catch (Throwable t) {
+      try {
+        startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+      } catch (Throwable ignored) {
+      }
+    }
+  }
+
+  // ---------- WebView permissions ----------
 
   private void handlePermissionRequest(PermissionRequest request) {
     String[] resources = request.getResources();
@@ -215,6 +414,8 @@ public class MainActivity extends Activity {
     super.onActivityResult(requestCode, resultCode, data);
   }
 
+  // ---------- دورة الحياة ----------
+
   @Override
   protected void onSaveInstanceState(Bundle outState) {
     super.onSaveInstanceState(outState);
@@ -222,19 +423,31 @@ public class MainActivity extends Activity {
   }
 
   @Override
+  protected void onResume() {
+    super.onResume();
+    ChatlyService.setVisible(true);
+    ChatlyService.start(getApplicationContext());
+    if (web != null) web.onResume();
+    ui.postDelayed(this::nudgePage, 400);
+    ui.postDelayed(this::nudgePage, 1500);
+  }
+
+  @Override
   protected void onPause() {
+    ChatlyService.setVisible(false);
     if (web != null) web.onPause();
     super.onPause();
   }
 
   @Override
-  protected void onResume() {
-    super.onResume();
-    if (web != null) web.onResume();
+  protected void onStop() {
+    ChatlyService.setVisible(false);
+    super.onStop();
   }
 
   @Override
   protected void onDestroy() {
+    ui.removeCallbacksAndMessages(null);
     if (web != null) {
       web.destroy();
       web = null;
@@ -245,6 +458,6 @@ public class MainActivity extends Activity {
   @Override
   public void onBackPressed() {
     if (web != null && web.canGoBack()) web.goBack();
-    else super.onBackPressed();
+    else moveTaskToBack(true);
   }
 }

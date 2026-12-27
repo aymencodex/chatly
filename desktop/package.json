@@ -1,6 +1,6 @@
 {
   "name": "chatly-desktop",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
   "description": "Chatly desktop client for Windows",
   "main": "main.js",
@@ -23,6 +23,7 @@
     },
     "files": [
       "main.js",
+      "preload.js",
       "offline.html",
       "icon.ico",
       "package.json"

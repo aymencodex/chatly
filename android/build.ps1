@@ -48,12 +48,16 @@ if ($LASTEXITCODE -ne 0) { throw 'aapt2 compile failed' }
 & $aapt2 link -o (Join-Path $build 'base.apk') -I $androidJar --manifest (Join-Path $root 'AndroidManifest.xml') -R (Join-Path $build 'res.zip') --java (Join-Path $build 'gen') --auto-add-overlay
 if ($LASTEXITCODE -ne 0) { throw 'aapt2 link failed' }
 
-# 2) Patch the start URL and compile Java
-$src = Get-Content -Raw -Encoding UTF8 (Join-Path $root 'java\com\chatly\app\MainActivity.java')
-$src = $src -replace 'START_URL = "[^"]*"', "START_URL = `"$StartUrl`""
-$mainOut = Join-Path $build 'src\com\chatly\app\MainActivity.java'
-[System.IO.File]::WriteAllText($mainOut, $src, (New-Object System.Text.UTF8Encoding($false)))
-$sources = @($mainOut, (Join-Path $build 'gen\com\chatly\app\R.java'))
+# 2) Patch the start URL and compile Java (every class in java\com\chatly\app)
+$sources = @()
+Get-ChildItem (Join-Path $root 'java\com\chatly\app') -Filter '*.java' | ForEach-Object {
+  $src = Get-Content -Raw -Encoding UTF8 $_.FullName
+  $src = $src -replace 'START_URL = "[^"]*"', "START_URL = `"$StartUrl`""
+  $outFile = Join-Path $build "src\com\chatly\app\$($_.Name)"
+  [System.IO.File]::WriteAllText($outFile, $src, (New-Object System.Text.UTF8Encoding($false)))
+  $sources += $outFile
+}
+$sources += (Join-Path $build 'gen\com\chatly\app\R.java')
 & javac -encoding UTF-8 -source 8 -target 8 -Xlint:-options -classpath $androidJar -d (Join-Path $build 'classes') @sources
 if ($LASTEXITCODE -ne 0) { throw 'javac failed' }
 & jar cf (Join-Path $build 'classes.jar') -C (Join-Path $build 'classes') .

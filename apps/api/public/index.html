@@ -323,7 +323,10 @@ const prefs=()=>({on:store('sound')!=='off',vol:Number(store('vol')??.5)});
 let audio,lastSound=0;
 function chime(){const{on,vol}=prefs();if(!on||!vol||Date.now()-lastSound<1200)return;lastSound=Date.now();audio??=new AudioContext();audio.resume();
   [[660,0],[990,.09]].forEach(([freq,d])=>{const o=audio.createOscillator(),g=audio.createGain(),at=audio.currentTime+d;o.frequency.value=freq;g.gain.setValueAtTime(.001,at);g.gain.exponentialRampToValueAtTime(vol*.3,at+.02);g.gain.exponentialRampToValueAtTime(.001,at+.35);o.connect(g).connect(audio.destination);o.start(at);o.stop(at+.4)})}
-function notify(body){chime();if(document.hidden&&window.Notification?.permission==='granted')new Notification('Chatly',{body})}
+const AND=window.ChatlyNative||null,DESK=window.chatlyDesktop||null;
+function notify(body){if(AND&&document.hidden)return;chime();if(!document.hidden)return;
+  if(DESK?.notify){DESK.notify('Chatly',body);return}
+  if(window.Notification?.permission==='granted'){const n=new Notification('Chatly',{body});n.onclick=()=>{window.focus();DESK?.focus?.()}}}
 const profile=()=>ask('profile',[['name','text',me.name],['username','text',me.username]],'/auth/profile',async()=>{dlg.close();await boot()});
 const time=at=>new Date(at).toLocaleTimeString(lang==='ar'?'ar-DZ':lang,{hour:'2-digit',minute:'2-digit'});
 function draw(){
@@ -393,7 +396,7 @@ const signal=(to,data)=>api('/chat/signal',{to,data});
 function round(name,label,fn,cls=''){const b=btn(icon(name),fn,'round '+cls);b.title=t(label);b.setAttribute('aria-label',t(label));return b}
 function screen_(c,...buttons){$('call')?.remove();const box=el('div',c.video&&c.pc?'live':'');box.id='call';c.label=el('div','',t(c.state));
   box.append(c.remote,el('div','who',...c.video&&c.pc?[]:[el('div','ring',avatar(c.name,false,c.peer))],el('h2','',c.name),c.label),...c.local?[c.local]:[],el('div','bar',...buttons));document.body.append(box);c.remote.play?.().catch(()=>{})}
-function endCall(tell=true){const c=call;if(!c)return;call=null;clearTimeout(c.timeout);clearInterval(c.timer);c.stream?.getTracks().forEach(x=>x.stop());c.pc?.close();$('call')?.remove();if(tell)signal(c.peer,{kind:'end',missed:!c.offer&&!c.timer}).catch(()=>{})}
+function endCall(tell=true){const c=call;if(!c)return;call=null;window.ChatlyNative?.callEnded?.();clearTimeout(c.timeout);clearInterval(c.timer);c.stream?.getTracks().forEach(x=>x.stop());c.pc?.close();$('call')?.remove();if(tell)signal(c.peer,{kind:'end',missed:!c.offer&&!c.timer}).catch(()=>{})}
 const videoEl=(video,cls)=>{const v=el(video?'video':'audio',cls);v.autoplay=true;v.playsInline=true;return v};
 async function connectCall(c){c.stream=await media(c.video);if(call!==c)return c.stream.getTracks().forEach(x=>x.stop());
   c.pc=new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]});c.stream.getTracks().forEach(x=>c.pc.addTrack(x,c.stream));
@@ -409,6 +412,7 @@ async function startCall(video){if(call||!peer||isG(peer))return;const c=call={p
   try{await connectCall(c);controls(c);await c.pc.setLocalDescription(await c.pc.createOffer());await signal(c.peer,{kind:'offer',video,sdp:c.pc.localDescription});c.timeout=setTimeout(()=>endCall(),40000)}catch(e){endCall(false);fail(e)}}
 async function onCall({from,name,data}){
   if(data.kind==='offer'){if(call)return signal(from,{kind:'end'});const c=call={peer:from,name,video:!!data.video,offer:data.sdp,state:data.video?'vid':'vcall',remote:videoEl(data.video),ice:[]};
+    window.ChatlyNative?.callShown?.();
     chime();notify(t(c.state)+' · '+name);c.timeout=setTimeout(()=>endCall(false),45000);
     screen_(c,round(c.video?'video':'phone','accept',async()=>{try{await connectCall(c);await c.pc.setRemoteDescription(c.offer);for(const i of c.ice)await c.pc.addIceCandidate(i);
       await c.pc.setLocalDescription(await c.pc.createAnswer());await signal(from,{kind:'answer',sdp:c.pc.localDescription});c.state='incall';controls(c)}catch(e){endCall();fail(e)}},'go'),round('phone','decline',()=>endCall(),'stop'));return}
@@ -459,7 +463,7 @@ function render(){
     const others=el('div','col');api('/auth/accounts').then(l=>others.append(...l.filter(a=>!a.current).map(a=>btn(el('div','row',avatar(a.name||a.email,false,a.username),a.name||a.email),()=>useAccount(a.email))))).catch(()=>{});
     wrap.append(el('div','grid',
       box('account',others,btn(t('addAcc'),()=>{$('app').hidden=true;signIn();showSaved()}),el('div','row',avatar(me.name,false,me.username),el('div','grow',me.name,el('div','dim',at(me.username)),el('div','dim',me.email))),btn(t('profile'),profile),btn(t('changeP'),chooseAvatar),btn(t('delP'),async()=>{await api('/media/avatar/delete',{});version=Date.now();boot()}),
-        btn(t('phone'),()=>ask('phone',[['phone','tel']],'/auth/phone/send',()=>ask('code',[['code']],'/auth/phone/verify'))),btn(t('logout'),async()=>{await api('/auth/logout',{});location.reload()})),
+        btn(t('phone'),()=>ask('phone',[['phone','tel']],'/auth/phone/send',()=>ask('code',[['code']],'/auth/phone/verify'))),btn(t('logout'),async()=>{await api('/auth/logout',{});window.ChatlyNative?.kick?.();location.reload()})),
       box('appearance',el('div','row',...['light','dark','system'].map(m=>choice('theme',m,t(m)))),el('span','dim',t('accent')),el('div','row',...['#4c7dff','#0f8f9c','#64748b'].map(dot)),slider('blur','glass',48,2,28),slider('glow','glow',1,.05,.6)),
       box('security',
         btn(t('byPhone'),async()=>{const s=await api('/chat/discoverable',{});if(!s.phone)return toast(t('phone'));const n=await api('/chat/discoverable',{on:!s.on});toast(t('byPhone')+(n.on?' ✓':' ✕'))}),
@@ -521,16 +525,16 @@ $('newGroup').onclick=()=>newGroup().catch(fail);
 $('more').onclick=e=>{e.stopPropagation();if(isG(peer))return groupInfo().catch(fail);
   const code=async()=>{const{key}=await api('/chat/key?with='+peer);if(!key||!myKey)return toast(t('noKey'));sheet('safety',el('h3','',await E2E.code(myKey.pub,key)))};menu(e.clientX,e.clientY,[btn(t('safety'),code),btn(t('block'),async()=>{if(confirm(t('sure'))){await relate(peer,'block');close()}})])};
 addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key==='k'){e.preventDefault();$('search').focus()}else if(e.key==='Escape'&&!dlg.open&&peer)close()});
-document.addEventListener('visibilitychange',seen);
+document.addEventListener('visibilitychange',()=>{seen();if(!document.hidden)window.__chatlyNativeResume?.()});
 document.querySelectorAll('[data-ic]').forEach(b=>{b.append(icon(b.dataset.ic));if(b.dataset.i){b.title=t(b.dataset.i);b.setAttribute('aria-label',b.title)}});
 $('search').placeholder=t('search');$('text').placeholder=t('message');$('empty').textContent=t('pick');
 let ws;
 function connect(){
   ws=new WebSocket(location.origin.replace('http','ws')+'/ws');
-  ws.onopen=()=>{friends();refresh();if(peer)history()};
+  ws.onopen=()=>{friends();refresh();if(peer)history();window.__chatlyNativeResume?.()};
   ws.onclose=()=>setTimeout(connect,2000);
   ws.onmessage=e=>{const m=JSON.parse(e.data);
-    if(m.type==='call')return onCall(m).catch(fail);
+    if(m.type==='call'){if(AND&&document.hidden)return;return onCall(m).catch(fail)}
     if(m.type==='friends'){refresh();return friends()}
     if(m.type==='typing'){if(m.from===peer){typingUntil=Date.now()+3000;status();setTimeout(status,3100)}return}
     if(m.type==='read'){if(m.by===peer)history();return}
@@ -547,6 +551,13 @@ async function boot(){
   go(view);
   await setupKeys().catch(fail);
   if(!ws)connect();
+  window.ChatlyNative?.ready?.();
 }
+function nativeResume(){
+  const b=window.ChatlyNative;if(!b||!me?.username)return;
+  try{const raw=b.takePendingCall?.();if(raw){if(!call)onCall(JSON.parse(raw)).catch(fail);else b.callShown?.()}else if(call&&(call.state==='vcall'||call.state==='vid'))b.callShown?.()}catch(e){}
+  try{const c=b.takePendingChat?.();if(c&&!call){const o=JSON.parse(c);if(o?.username)open(o.username,o.name||o.username).catch(fail)}}catch(e){}
+}
+window.__chatlyNativeResume=nativeResume;
 boot();
 </script>
