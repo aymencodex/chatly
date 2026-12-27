@@ -12,6 +12,7 @@ const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 const fail = (status: number, message: string): never => {
   throw new HttpException(message, status);
 };
+export const dateStr = (v: any): string | null => (v ? (v instanceof Date ? v.toISOString().slice(0, 10) : String(v).slice(0, 10)) : null);
 
 function credentials(body: any) {
   const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : '';
@@ -192,7 +193,27 @@ export class AuthController {
   @Get('me')
   async me(@Req() req: Request) {
     const u = await this.user(req);
-    return { email: u.email, username: u.username, name: u.display_name };
+    return { email: u.email, username: u.username, name: u.display_name, birthday: dateStr(u.birthday) };
+  }
+
+  // تاريخ الميلاد (اختياري) لتذكيرات المناسبات بين الأصدقاء
+  @Post('birthday')
+  @HttpCode(200)
+  async birthday(@Req() req: Request, @Body() body: any) {
+    const u = await this.user(req);
+    this.limit('bday:' + u.id, 30);
+    const raw = typeof body?.date === 'string' ? body.date.trim() : '';
+    if (!raw) {
+      await this.db.query('UPDATE users SET birthday = NULL WHERE id = $1', [u.id]);
+      return { birthday: null };
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) fail(400, 'تاريخ غير صالح');
+    const [y, m, d] = raw.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d || y < 1900 || dt.getTime() > Date.now())
+      fail(400, 'تاريخ غير صالح');
+    await this.db.query('UPDATE users SET birthday = $1 WHERE id = $2', [raw, u.id]);
+    return { birthday: raw };
   }
 
   @Get('username')

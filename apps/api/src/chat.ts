@@ -1,10 +1,11 @@
-import { Body, Controller, Get, HttpCode, HttpException, Inject, Injectable, Post, Query, Req } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, HttpException, Inject, Injectable, OnModuleDestroy, OnModuleInit, Post, Query, Req } from '@nestjs/common';
 import type { Request } from 'express';
 import type { Server } from 'http';
 import { WebSocket, WebSocketServer } from 'ws';
 import * as argon2 from 'argon2';
 import { randomBytes } from 'crypto';
-import { AuthController, Db, DB } from './auth';
+import { AuthController, dateStr, Db, DB } from './auth';
+import { normalizeUrl, scanLink } from './links';
 import { removeFile, saveMedia } from './media';
 import { PushService } from './push';
 
@@ -73,14 +74,39 @@ const fail = (status: number, message: string): never => {
 const DEVICE = /^[A-Za-z0-9_-]{8,64}$/;
 const KEY = /^B[A-Za-z0-9+/]{86}=$/;
 
+const THEMES = ['', 'ocean', 'sunset', 'forest', 'rose', 'violet', 'midnight', 'sand'];
+const STATUS_BG = ['a', 'b', 'c', 'd', 'e', 'f'];
+const FEATURE_KINDS = ['poll', 'event', 'list'];
+const SCHED_KINDS = ['poll', 'event', 'list'];
+const FIXED_OCCASIONS = [
+  { key: 'newyear', month: 1, day: 1 },
+  { key: 'yennayer', month: 1, day: 12 },
+  { key: 'womens', month: 3, day: 8 },
+  { key: 'labor', month: 5, day: 1 },
+  { key: 'indep', month: 7, day: 5 },
+  { key: 'revolution', month: 11, day: 1 },
+];
+
 @Controller('chat')
-export class ChatController {
+export class ChatController implements OnModuleInit, OnModuleDestroy {
+  private schedTimer: any = null;
+  private dispatching = false;
+
   constructor(
     @Inject(DB) private db: Db,
     @Inject(AuthController) private auth: AuthController,
     @Inject(Hub) private hub: Hub,
     @Inject(PushService) private pushSvc: PushService,
   ) {}
+
+  onModuleInit() {
+    this.schedTimer = setInterval(() => { this.dispatchDue().catch(() => {}); }, 10_000);
+    this.schedTimer.unref?.();
+  }
+
+  onModuleDestroy() {
+    if (this.schedTimer) clearInterval(this.schedTimer);
+  }
 
   private async pair(req: Request, username: unknown) {
     const me = await this.auth.user(req);
@@ -111,12 +137,15 @@ export class ChatController {
   async relations(@Req() req: Request) {
     const me = await this.auth.user(req);
     const { rows } = await this.db.query(
-      `SELECT u.id, u.username, u.display_name AS name, f.created_at AS at,
+      `SELECT u.id, u.username, u.display_name AS name, f.created_at AS at, u.birthday,
          CASE WHEN f.accepted THEN 'friend' WHEN f.a = $1 THEN 'sent' ELSE 'incoming' END AS state
        FROM friendships f JOIN users u ON u.id = CASE WHEN f.a = $1 THEN f.b ELSE f.a END WHERE f.a = $1 OR f.b = $1
-       UNION ALL SELECT u.id, u.username, u.display_name, NULL, 'blocked' FROM blocks k JOIN users u ON u.id = k.b WHERE k.a = $1`,
+       UNION ALL SELECT u.id, u.username, u.display_name, NULL, NULL, 'blocked' FROM blocks k JOIN users u ON u.id = k.b WHERE k.a = $1`,
       [me.id]);
-    return Promise.all(rows.map(async ({ id, ...r }) => ({ ...r, online: r.state === 'friend' && (await this.hub.online(id)) })));
+    return Promise.all(rows.map(async ({ id, ...r }) => ({
+      ...r, birthday: r.state === 'friend' ? dateStr(r.birthday) : null,
+      online: r.state === 'friend' && (await this.hub.online(id)),
+    })));
   }
 
   // إشارات المكالمة فقط؛ الصوت والصورة ينتقلان مباشرة بين الجهازين
@@ -238,8 +267,10 @@ export class ChatController {
     this.auth.limit('del:' + me.id);
     if (!(await argon2.verify(me.password_hash, String(b?.password ?? '')))) fail(400, 'كلمة المرور الحالية خاطئة');
     const files = await this.db.query('SELECT media FROM messages WHERE sender_id = $1 AND media IS NOT NULL', [me.id]);
+    const stFiles = await this.db.query('SELECT media FROM statuses WHERE user_id = $1 AND media IS NOT NULL', [me.id]);
+    await this.db.query("DELETE FROM conversations WHERE pair = 's:' || $1::text", [me.id]);
     await this.db.query('DELETE FROM users WHERE id = $1', [me.id]);
-    for (const f of files.rows) await removeFile(this.db, f.media);
+    for (const f of [...files.rows, ...stFiles.rows]) await removeFile(this.db, f.media);
     await removeFile(this.db, me.avatar);
     // كل مجموعة بقيت بلا مشرف تحصل على واحد
     await this.db.query(
@@ -314,6 +345,16 @@ export class ChatController {
     return { reply };
   }
 
+  // دارجة AI: دارجة جزائرية ↔ فصحى / فرنسية / إنجليزية
+  private aiLang(t: unknown) {
+    const v = String(t ?? '').trim().toLowerCase();
+    if (['darja', 'darjah', 'dz', 'darija'].includes(v)) return 'Algerian Darija (الدارجة الجزائرية بالحروف العربية)';
+    if (['ar', 'ar-dz', 'fusha', 'msa'].includes(v)) return 'Modern Standard Arabic (الفصحى)';
+    if (['fr', 'french', 'francais', 'français'].includes(v)) return 'French';
+    if (['en', 'english'].includes(v)) return 'English';
+    return null;
+  }
+
   @Post('translate')
   @HttpCode(200)
   async translate(@Req() req: Request, @Body() b: any) {
@@ -321,9 +362,12 @@ export class ChatController {
     this.auth.limit('ai:' + me.id, 120);
     const text = String(b?.text ?? '').trim().slice(0, 4000);
     if (!text) fail(400, 'طلب غير صالح');
-    const to = String(b?.to ?? 'ar').slice(0, 20);
+    const lang = this.aiLang(b?.to ?? 'ar');
+    if (!lang) fail(400, 'طلب غير صالح');
     const out = await this.ai([{ role: 'user', content: text }],
-      `Translate the user's message to ${to}. Return only the translation, keeping tone and formatting.`, 1200);
+      `You are a translator specialised in Algerian Arabic (Darija) and its dialects. Detect the source language automatically. Translate the user's message into ${lang}. ` +
+      'If the target is Algerian Darija, write natural everyday Algerian Darija in Arabic script (not MSA, not Moroccan or Egyptian dialect); if the source is already Darija keep it natural. ' +
+      'If the target is Modern Standard Arabic, produce clear فصحى. Keep tone, names, emojis and formatting. Return only the translation, no explanations.', 1200);
     return { text: out };
   }
 
@@ -334,8 +378,14 @@ export class ChatController {
     this.auth.limit('ai:' + me.id, 120);
     const text = String(b?.last ?? '').trim().slice(0, 1500);
     if (!text) fail(400, 'طلب غير صالح');
-    const out = await this.ai([{ role: 'user', content: text }],
-      'Suggest 3 short, natural replies to the last message. Reply in the same language as the message. Output only a JSON array of 3 strings, nothing else.', 250);
+    const ctx = (Array.isArray(b?.context) ? b.context : []).slice(-6)
+      .map((x: any) => String(x ?? '').trim().slice(0, 300)).filter(Boolean);
+    const prompt = 'You suggest quick replies in a chat. Suggest 3 short, natural replies (max 12 words each) to the last message, ' +
+      'written in the SAME language and dialect as that message: if it is Algerian Darija, answer in Algerian Darija (Arabic script, natural and friendly); ' +
+      'if French answer in French; if English answer in English; if Modern Standard Arabic answer in Arabic. Match the tone (friendly, sad, funny, formal). ' +
+      'Do not repeat the same idea. Output only a JSON array of 3 strings, nothing else.' +
+      (ctx.length ? '\n\nRecent conversation for context:\n' + ctx.join('\n') : '');
+    const out = await this.ai([{ role: 'user', content: text }], prompt, 250);
     let list: string[] = [];
     try {
       const parsed = JSON.parse(out.replace(/^```(?:json)?|```$/g, '').trim());
@@ -361,9 +411,11 @@ export class ChatController {
 
   @Post('transcribe')
   @HttpCode(200)
-  async transcribe(@Req() req: Request) {
+  async transcribe(@Req() req: Request, @Query('to') to?: string) {
     const me = await this.auth.user(req);
     this.auth.limit('tr:' + me.id, 40);
+    const target = to ? this.aiLang(to) : null;
+    if (to && !target) fail(400, 'طلب غير صالح');
     const parts: Buffer[] = [];
     let size = 0;
     for await (const chunk of req) {
@@ -385,7 +437,9 @@ export class ChatController {
         body: JSON.stringify({
           contents: [{ parts: [
             { inline_data: { mime_type: mime, data: data.toString('base64') } },
-            { text: 'Transcribe this audio message verbatim. Return only the transcript in its original language, with no extra commentary.' },
+            { text: target
+              ? `Transcribe this audio message, then translate and adapt it into ${target}. The speakers may be speaking Algerian Darija or a mix of Darija, Arabic, French and English; understand the Darija correctly. Return only the final ${target} text with no commentary or notes.`
+              : 'Transcribe this audio message verbatim. The speakers may be speaking Algerian Darija or a mix of Darija, Arabic, French and English. Return only the transcript in its original language, with no extra commentary.' },
           ] }],
         }),
       });
@@ -438,10 +492,11 @@ export class ChatController {
     return rows.map((r) => ({ id: String(r.id), key: String(r.key), user: String(r.user) }));
   }
 
-  // أجهزة الطرف الآخر + أجهزتي (للمحادثات الفردية)، أو أجهزة كل أعضاء المجموعة
+  // أجهزة الطرف الآخر + أجهزتي (للمحادثات الفردية)، أو أجهزة كل أعضاء المجموعة، أو أجهزتي فقط للمحفوظات
   @Get('keys')
-  async keys(@Req() req: Request, @Query('with') username?: string, @Query('group') gid?: string) {
+  async keys(@Req() req: Request, @Query('with') username?: string, @Query('group') gid?: string, @Query('saved') saved?: string) {
     const me = await this.auth.user(req);
+    if (saved) return { devices: await this.deviceList([me.id]) };
     if (gid) {
       const g = await this.group(req, gid);
       const ms = await this.members(g.id);
@@ -498,6 +553,7 @@ export class ChatController {
   @Post('read')
   @HttpCode(200)
   async read(@Req() req: Request, @Body() body: any) {
+    if (body?.saved) return {};
     if (body?.group) {
       const g = await this.group(req, body.group);
       await this.db.query(
@@ -776,7 +832,7 @@ export class ChatController {
   @Get('prefs')
   async getPrefs(@Req() req: Request) {
     const me = await this.auth.user(req);
-    const { rows } = await this.db.query('SELECT conv, muted, pinned, archived FROM chat_prefs WHERE user_id = $1', [me.id]);
+    const { rows } = await this.db.query('SELECT conv, muted, pinned, archived, theme FROM chat_prefs WHERE user_id = $1', [me.id]);
     return rows;
   }
 
@@ -786,15 +842,29 @@ export class ChatController {
     const me = await this.auth.user(req);
     const conv = String(b?.conv ?? '').slice(0, 80);
     if (!conv) fail(400, 'طلب غير صالح');
-    const cur = (await this.db.query('SELECT * FROM chat_prefs WHERE user_id = $1 AND conv = $2', [me.id, conv])).rows[0] || { muted: false, pinned: false, archived: false };
+    const cur = (await this.db.query('SELECT * FROM chat_prefs WHERE user_id = $1 AND conv = $2', [me.id, conv])).rows[0] || { muted: false, pinned: false, archived: false, theme: '' };
     const pick = (k: string) => (typeof b?.[k] === 'boolean' ? b[k] : cur[k]);
-    const row = { muted: pick('muted'), pinned: pick('pinned'), archived: pick('archived') };
+    let theme = cur.theme || '';
+    if (b?.theme !== undefined) {
+      if (typeof b.theme !== 'string' || !THEMES.includes(b.theme)) fail(400, 'طلب غير صالح');
+      theme = b.theme;
+    }
+    const row = { muted: pick('muted'), pinned: pick('pinned'), archived: pick('archived'), theme };
     await this.db.query(
-      `INSERT INTO chat_prefs(user_id, conv, muted, pinned, archived) VALUES($1, $2, $3, $4, $5)
-       ON CONFLICT (user_id, conv) DO UPDATE SET muted = $3, pinned = $4, archived = $5, updated_at = now()`,
-      [me.id, conv, row.muted, row.pinned, row.archived]);
+      `INSERT INTO chat_prefs(user_id, conv, muted, pinned, archived, theme) VALUES($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (user_id, conv) DO UPDATE SET muted = $3, pinned = $4, archived = $5, theme = $6, updated_at = now()`,
+      [me.id, conv, row.muted, row.pinned, row.archived, row.theme]);
     await this.hub.push([me.id], { type: 'prefs' });
     return { conv, ...row };
+  }
+
+  // ---------- الرسائل المحفوظة (Saved Messages) ----------
+  private async ensureSaved(me: any) {
+    const conv = (await this.db.query(
+      "INSERT INTO conversations(pair) VALUES('s:' || $1::text) ON CONFLICT (pair) DO UPDATE SET pair = excluded.pair RETURNING id, ttl_seconds", [me.id])).rows[0];
+    await this.db.query(
+      'INSERT INTO conversation_members(conversation_id, user_id) VALUES($1, $2) ON CONFLICT DO NOTHING', [conv.id, me.id]);
+    return conv;
   }
 
   // ---------- الرسائل المختفية ----------
@@ -859,19 +929,71 @@ export class ChatController {
       for (const x of rr.rows) replies.set(x.seq, x);
     }
     for (const row of rows) row.reply = row.replyTo ? replies.get(row.replyTo) || null : null;
+    await this.attachFeatures(rows);
     return rows;
   }
 
+  private async featureVotes(seqs: number[]) {
+    const map = new Map<number, { choice: number; users: string[] }[]>();
+    if (!seqs.length) return map;
+    const ph = seqs.map((_, i) => '$' + (i + 1)).join(',');
+    const { rows } = await this.db.query(
+      `SELECT v.message_seq AS seq, v.choice, u.username FROM feature_votes v JOIN users u ON u.id = v.user_id
+       WHERE v.message_seq IN (${ph}) ORDER BY v.created_at`, seqs);
+    for (const r of rows) {
+      const n = Number(r.seq);
+      let arr = map.get(n);
+      if (!arr) map.set(n, (arr = []));
+      let e = arr.find((x) => x.choice === r.choice);
+      if (!e) arr.push((e = { choice: Number(r.choice), users: [] }));
+      e.users.push(r.username);
+    }
+    return map;
+  }
+
+  private async featureItems(seqs: number[]) {
+    const map = new Map<number, any[]>();
+    if (!seqs.length) return map;
+    const ph = seqs.map((_, i) => '$' + (i + 1)).join(',');
+    const { rows } = await this.db.query(
+      `SELECT i.message_seq AS seq, i.id, i.cipher, i.done, i.created_at AS at,
+              a.username AS by, d.username AS "doneBy"
+       FROM feature_items i JOIN users a ON a.id = i.added_by LEFT JOIN users d ON d.id = i.done_by
+       WHERE i.message_seq IN (${ph}) ORDER BY i.created_at, i.id`, seqs);
+    for (const r of rows) {
+      const n = Number(r.seq);
+      let arr = map.get(n);
+      if (!arr) map.set(n, (arr = []));
+      arr.push({ id: r.id, cipher: r.cipher, by: r.by, done: !!r.done, doneBy: r.doneBy || null, at: r.at });
+    }
+    return map;
+  }
+
+  private async attachFeatures(rows: any[]) {
+    for (const row of rows) if (FEATURE_KINDS.includes(row.kind)) { row.votes = []; row.items = []; }
+    const seqs = rows.filter((r) => Number.isInteger(r.seq) && FEATURE_KINDS.includes(r.kind)).map((r) => r.seq as number);
+    if (!seqs.length) return rows;
+    const [votes, items] = await Promise.all([this.featureVotes(seqs), this.featureItems(seqs)]);
+    for (const row of rows) if (seqs.includes(row.seq)) { row.votes = votes.get(row.seq) || []; row.items = items.get(row.seq) || []; }
+    return rows;
+  }
+
+  private async featureState(seq: number) {
+    const [votes, items] = await Promise.all([this.featureVotes([seq]), this.featureItems([seq])]);
+    return { votes: votes.get(seq) || [], items: items.get(seq) || [] };
+  }
+
   @Get('messages')
-  async messages(@Req() req: Request, @Query('with') username: string, @Query('group') gid?: string) {
+  async messages(@Req() req: Request, @Query('with') username: string, @Query('group') gid?: string, @Query('saved') saved?: string) {
     await this.cleanupExpired();
-    const key = gid
-      ? (await this.db.query('SELECT pair FROM conversations WHERE id = $1', [(await this.group(req, gid)).id])).rows[0].pair
-      : (await this.pair(req, username)).key;
+    let key: string;
+    if (saved) key = 's:' + (await this.auth.user(req)).id;
+    else if (gid) key = (await this.db.query('SELECT pair FROM conversations WHERE id = $1', [(await this.group(req, gid)).id])).rows[0].pair;
+    else key = (await this.pair(req, username)).key;
     const { rows } = await this.db.query(
       `SELECT m.seq::int, m.client_id AS "clientId", u.username AS sender, m.body, m.media, m.kind, m.name,
          m.opened_at IS NOT NULL AS opened, m.created_at AS at, m.read_at IS NOT NULL AS read,
-         m.reply_to::int AS "replyTo", m.edited_at AS "editedAt", m.pinned_at IS NOT NULL AS pinned
+         m.reply_to::int AS "replyTo", m.edited_at AS "editedAt", m.pinned_at IS NOT NULL AS pinned, m.silent
        FROM messages m JOIN conversations c ON c.id = m.conversation_id JOIN users u ON u.id = m.sender_id
        WHERE c.pair = $1 AND (m.expires_at IS NULL OR m.expires_at > now()) ORDER BY m.seq DESC LIMIT 50`,
       [key],
@@ -884,7 +1006,9 @@ export class ChatController {
   async send(@Req() req: Request, @Body() b: any) {
     const body = typeof b?.body === 'string' ? b.body.trim() : '';
     if (!body || body.length > this.maxBody(body)) fail(400, 'الرسالة فارغة أو طويلة جداً');
-    return this.store(req, b, body, undefined, undefined, b?.sticker === true);
+    const fk = FEATURE_KINDS.includes(b?.kind) ? String(b.kind) : null;
+    if (fk && !b?.group) fail(400, 'طلب غير صالح');
+    return this.store(req, b, body, undefined, undefined, b?.sticker === true, fk, b?.silent === true);
   }
 
   @Post('upload')
@@ -893,24 +1017,31 @@ export class ChatController {
     return this.store(req, q, '', String(q.kind ?? 'image'), String(q.name ?? ''));
   }
 
-  private async store(req: Request, b: any, body: string, kind?: string, name?: string, sticker = false) {
+  private async store(req: Request, b: any, body: string, kind?: string, name?: string, sticker = false, featureKind: string | null = null, silent = false) {
+    const saved = !b?.group && !!b?.saved;
     const g = b?.group ? await this.group(req, b.group) : null;
-    const p = g ? null : await this.pair(req, b?.to);
-    const me = g ? g.me : p!.me;
+    const p = g || saved ? null : await this.pair(req, b?.to);
+    const me = g ? g.me : p ? p.me : await this.auth.user(req);
     this.auth.limit((kind ? 'upload:' : 'msg:') + me.id, kind ? 100 : 600);
     if (g && kind === 'once') fail(400, 'طلب غير صالح');
+    if (featureKind && !g) fail(400, 'طلب غير صالح');
     if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(b.clientId)) fail(400, 'clientId غير صالح');
 
-    let conv = g?.id;
-    let ttl = g?.ttl ?? 0;
-    if (p) {
-      const { other, key } = p;
+    let conv: string;
+    let ttl = 0;
+    if (saved) {
+      conv = (await this.ensureSaved(me)).id;
+    } else if (g) {
+      conv = g.id;
+      ttl = g.ttl;
+    } else {
+      const { other, key } = p!;
       if (!(await this.friends(me.id, other.id))) fail(403, 'أضفه صديقاً أولاً');
       const c = await this.ensureDirect(me, other, key);
       conv = c.id;
       ttl = Number(c.ttl_seconds) || 0;
     }
-    const ids = g ? (await this.members(g.id)).map((m) => m.id) : [me.id, p!.other.id];
+    const ids = saved ? [me.id] : g ? (await this.members(g.id)).map((m) => m.id) : [me.id, p!.other.id];
     let replySeq: number | null = null;
     if (Number.isInteger(b?.replyTo)) {
       const target = await this.db.query('SELECT seq FROM messages WHERE seq = $1 AND conversation_id = $2', [b.replyTo, conv]);
@@ -920,13 +1051,13 @@ export class ChatController {
     const up = kind ? await saveMedia(this.db, me.id, req, kind, name) : null;
     const media = up?.id ?? null;
     const expires = ttl > 0 ? new Date(Date.now() + ttl * 1000) : null;
-    const storedKind = sticker ? 'sticker' : kind ?? null;
+    const storedKind = featureKind ?? (sticker ? 'sticker' : kind ?? null);
     // نفس clientId لا يُنشئ رسالة ثانية عند إعادة الإرسال
     const added = await this.db.query(
-      `INSERT INTO messages(conversation_id, sender_id, client_id, body, media, kind, name, reply_to, expires_at)
-       VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9)
+      `INSERT INTO messages(conversation_id, sender_id, client_id, body, media, kind, name, reply_to, expires_at, silent)
+       VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
        ON CONFLICT (sender_id, client_id) DO NOTHING RETURNING seq::int`,
-      [conv, me.id, b.clientId, body, media, storedKind, up?.name ?? null, replySeq, expires]);
+      [conv, me.id, b.clientId, body, media, storedKind, up?.name ?? null, replySeq, expires, silent && !sticker && !kind]);
     if (!added.rows[0]) await removeFile(this.db, media);
     if (added.rows[0]) {
       let reply: any = null;
@@ -939,6 +1070,7 @@ export class ChatController {
       const msg = {
         seq: added.rows[0].seq, clientId: b.clientId, sender: me.username, to: p?.other.username, group: g?.id,
         body, media, kind: storedKind, name: up?.name, at: new Date(), reply, replyTo: replySeq, reactions: [],
+        silent: silent && !sticker && !kind, saved: saved || undefined, ...(featureKind ? { votes: [], items: [] } : {}),
       };
       await this.hub.push(ids, msg);
       void this.notifyMessage(ids.filter((id) => id !== me.id), msg, me, g, up?.name);
@@ -947,9 +1079,10 @@ export class ChatController {
   }
 
   private async notifyMessage(userIds: string[], msg: any, me: any, g: any, name?: string) {
-    if (!userIds.length) return;
+    if (!userIds.length || msg.silent) return;
     const preview = msg.kind === 'image' ? '📷 صورة' : msg.kind === 'voice' ? '🎤 رسالة صوتية'
       : msg.kind === 'file' ? '📎 ' + (name || 'ملف') : msg.kind === 'once' ? '👁️ صورة لمرة واحدة'
+        : msg.kind === 'poll' ? '📊 استطلاع رأي' : msg.kind === 'event' ? '📅 حدث' : msg.kind === 'list' ? '📋 قائمة مشتركة'
         : (msg.body || '').startsWith('e2e') ? '🔒 رسالة جديدة' : String(msg.body || '').slice(0, 120);
     const sender = me.display_name || me.username;
     for (const uid of userIds) {
@@ -963,6 +1096,443 @@ export class ChatController {
 
   private async pushTo(userIds: string[], payload: any) {
     for (const uid of userIds) await this.pushSvc.send(uid, payload).catch(() => {});
+  }
+
+  // ---------- الحالات (24 ساعة) والأصدقاء المقربون ----------
+  private async friendIdsOf(userId: string) {
+    const { rows } = await this.db.query(
+      `SELECT CASE WHEN f.a = $1 THEN f.b ELSE f.a END AS id FROM friendships f
+       WHERE f.accepted AND (f.a = $1 OR f.b = $1)`, [userId]);
+    return rows.map((r) => r.id as string);
+  }
+
+  private async cleanupStatuses() {
+    const rows = await this.db.query('DELETE FROM statuses WHERE expires_at <= now() RETURNING media')
+      .then((r) => r.rows).catch(() => [] as any[]);
+    for (const r of rows) await removeFile(this.db, r.media);
+  }
+
+  @Get('statuses')
+  async statuses(@Req() req: Request) {
+    const me = await this.auth.user(req);
+    await this.cleanupStatuses();
+    const { rows } = await this.db.query(
+      `SELECT s.id::text, s.user_id AS uid, s.text, s.bg, s.media IS NOT NULL AS media, s.audience,
+              s.created_at AS at, s.expires_at AS "expiresAt", u.username, u.display_name AS name, (u.avatar IS NOT NULL) AS avatar,
+              EXISTS(SELECT 1 FROM status_views v WHERE v.status_id = s.id AND v.user_id = $1) AS seen
+       FROM statuses s JOIN users u ON u.id = s.user_id
+       WHERE s.expires_at > now() AND (
+         s.user_id = $1 OR (
+           (s.user_id IN (SELECT CASE WHEN f.a = $1 THEN f.b ELSE f.a END FROM friendships f WHERE f.accepted AND (f.a = $1 OR f.b = $1))
+            AND (s.audience = 'friends' OR s.user_id IN (SELECT user_id FROM close_friends WHERE friend_id = $1)))
+           AND NOT EXISTS (SELECT 1 FROM blocks k WHERE (k.a = $1 AND k.b = s.user_id) OR (k.b = $1 AND k.a = s.user_id))
+         )
+       ) ORDER BY s.created_at`, [me.id]);
+    const mine = rows.filter((r) => r.uid === me.id).map((r) => ({
+      id: r.id, text: r.text, bg: r.bg, media: !!r.media, audience: r.audience, at: r.at, expiresAt: r.expiresAt, viewers: [] as string[],
+    }));
+    const ids = mine.map((m) => m.id);
+    if (ids.length) {
+      const ph = ids.map((_, i) => '$' + (i + 1)).join(',');
+      const vs = await this.db.query(
+        `SELECT v.status_id::text AS id, u.username FROM status_views v JOIN users u ON u.id = v.user_id
+         WHERE v.status_id::text IN (${ph}) ORDER BY v.created_at`, ids);
+      for (const v of vs.rows) mine.find((m) => m.id === v.id)?.viewers.push(v.username);
+    }
+    const map = new Map<string, any>();
+    for (const r of rows) {
+      if (r.uid === me.id) continue;
+      let f = map.get(r.username);
+      if (!f) map.set(r.username, (f = { username: r.username, name: r.name || r.username, avatar: !!r.avatar, statuses: [], unseen: 0 }));
+      f.statuses.push({ id: r.id, text: r.text, bg: r.bg, media: !!r.media, at: r.at, expiresAt: r.expiresAt, seen: !!r.seen });
+      if (!r.seen) f.unseen++;
+    }
+    return { mine, friends: [...map.values()] };
+  }
+
+  @Post('status/upload')
+  @HttpCode(200)
+  async statusUpload(@Req() req: Request) {
+    const me = await this.auth.user(req);
+    this.auth.limit('stimg:' + me.id, 30);
+    const up = await saveMedia(this.db, me.id, req, 'image');
+    return { id: up.id };
+  }
+
+  @Post('status')
+  @HttpCode(200)
+  async createStatus(@Req() req: Request, @Body() b: any) {
+    const me = await this.auth.user(req);
+    this.auth.limit('status:' + me.id, 60);
+    await this.cleanupStatuses();
+    const text = String(b?.text ?? '').trim().slice(0, 300);
+    const bg = STATUS_BG.includes(b?.bg) ? b.bg : 'a';
+    const audience = b?.audience === 'close' ? 'close' : 'friends';
+    let media: string | null = null;
+    if (b?.media) {
+      const f = await this.db.query(
+        `SELECT f.id FROM files f WHERE f.id::text = $1 AND f.owner = $2
+           AND NOT EXISTS (SELECT 1 FROM statuses s WHERE s.media = f.id::text)`, [String(b.media), me.id]);
+      if (!f.rows[0]) fail(400, 'طلب غير صالح');
+      media = String(b.media);
+    }
+    if (!text && !media) fail(400, 'طلب غير صالح');
+    const n = await this.db.query('SELECT count(*)::int AS n FROM statuses WHERE user_id = $1 AND expires_at > now()', [me.id]);
+    if (n.rows[0].n >= 20) fail(400, 'الحد الأقصى 20 حالة نشطة');
+    const r = (await this.db.query(
+      `INSERT INTO statuses(user_id, text, bg, media, audience) VALUES($1, $2, $3, $4, $5) RETURNING id::text, created_at AS at, expires_at AS "expiresAt"`,
+      [me.id, text, bg, media, audience])).rows[0];
+    let targets: string[] = [];
+    if (audience === 'friends') targets = await this.friendIdsOf(me.id);
+    else targets = (await this.db.query(
+      `SELECT cf.friend_id AS id FROM close_friends cf WHERE cf.user_id = $1
+       AND EXISTS (SELECT 1 FROM friendships f WHERE f.accepted AND ((f.a = $1 AND f.b = cf.friend_id) OR (f.b = $1 AND f.a = cf.friend_id)))`,
+      [me.id])).rows.map((x) => x.id as string);
+    await this.hub.push([me.id, ...targets], { type: 'statuses' });
+    return { id: r.id, at: r.at, expiresAt: r.expiresAt };
+  }
+
+  @Post('status/view')
+  @HttpCode(200)
+  async viewStatus(@Req() req: Request, @Body() b: any) {
+    const me = await this.auth.user(req);
+    const { rows } = await this.db.query(
+      `SELECT s.id, s.user_id FROM statuses s WHERE s.id::text = $1 AND s.expires_at > now() AND (
+         s.user_id = $2 OR (
+           EXISTS (SELECT 1 FROM friendships f WHERE f.accepted AND ((f.a = s.user_id AND f.b = $2) OR (f.b = s.user_id AND f.a = $2)))
+           AND (s.audience = 'friends' OR EXISTS (SELECT 1 FROM close_friends cf WHERE cf.user_id = s.user_id AND cf.friend_id = $2))
+           AND NOT EXISTS (SELECT 1 FROM blocks k WHERE (k.a = $2 AND k.b = s.user_id) OR (k.b = $2 AND k.a = s.user_id))
+         )
+       )`, [String(b?.id ?? ''), me.id]);
+    const s = rows[0];
+    if (!s) fail(404, 'غير موجود');
+    if (s.user_id !== me.id) {
+      const ins = await this.db.query(
+        'INSERT INTO status_views(status_id, user_id) VALUES($1, $2) ON CONFLICT DO NOTHING RETURNING 1', [s.id, me.id]);
+      if (ins.rows[0]) await this.hub.push([s.user_id], { type: 'statusview', id: b.id });
+    }
+    return {};
+  }
+
+  @Post('status/delete')
+  @HttpCode(200)
+  async deleteStatus(@Req() req: Request, @Body() b: any) {
+    const me = await this.auth.user(req);
+    const { rows } = await this.db.query('DELETE FROM statuses WHERE id::text = $1 AND user_id = $2 RETURNING media', [String(b?.id ?? ''), me.id]);
+    if (!rows[0]) fail(404, 'غير موجود');
+    await removeFile(this.db, rows[0].media);
+    await this.hub.push([me.id, ...(await this.friendIdsOf(me.id))], { type: 'statuses' });
+    return {};
+  }
+
+  @Get('close')
+  async getClose(@Req() req: Request) {
+    const me = await this.auth.user(req);
+    const { rows } = await this.db.query(
+      `SELECT u.username FROM close_friends cf JOIN users u ON u.id = cf.friend_id WHERE cf.user_id = $1 ORDER BY u.username`, [me.id]);
+    return { list: rows.map((r) => r.username) };
+  }
+
+  @Post('close')
+  @HttpCode(200)
+  async setClose(@Req() req: Request, @Body() b: any) {
+    const me = await this.auth.user(req);
+    const { other } = await this.pair(req, b?.username);
+    if (!(await this.friends(me.id, other.id))) fail(403, 'أضفه صديقاً أولاً');
+    if (b?.on === false) await this.db.query('DELETE FROM close_friends WHERE user_id = $1 AND friend_id = $2', [me.id, other.id]);
+    else await this.db.query('INSERT INTO close_friends(user_id, friend_id) VALUES($1, $2) ON CONFLICT DO NOTHING', [me.id, other.id]);
+    const { rows } = await this.db.query(
+      `SELECT u.username FROM close_friends cf JOIN users u ON u.id = cf.friend_id WHERE cf.user_id = $1 ORDER BY u.username`, [me.id]);
+    return { list: rows.map((r) => r.username) };
+  }
+
+  // ---------- المسودات السحابية (مشفرة طرف-لطرف) ----------
+  @Get('drafts')
+  async drafts(@Req() req: Request) {
+    const me = await this.auth.user(req);
+    const { rows } = await this.db.query('SELECT conv, body, updated_at AS at FROM drafts WHERE user_id = $1', [me.id]);
+    return rows;
+  }
+
+  @Post('drafts')
+  @HttpCode(200)
+  async saveDraft(@Req() req: Request, @Body() b: any) {
+    const me = await this.auth.user(req);
+    const conv = typeof b?.conv === 'string' ? b.conv.trim() : '';
+    if (!conv || conv.length > 120 || !/^[\w:.@-]+$/.test(conv)) fail(400, 'طلب غير صالح');
+    const body = typeof b?.body === 'string' ? b.body : '';
+    if (!body.trim()) {
+      await this.db.query('DELETE FROM drafts WHERE user_id = $1 AND conv = $2', [me.id, conv]);
+    } else {
+      if (body.length > 64000) fail(413, 'طلب غير صالح');
+      await this.db.query(
+        `INSERT INTO drafts(user_id, conv, body, updated_at) VALUES($1, $2, $3, now())
+         ON CONFLICT (user_id, conv) DO UPDATE SET body = $3, updated_at = now()`, [me.id, conv, body]);
+    }
+    await this.hub.push([me.id], { type: 'drafts' });
+    return { ok: true };
+  }
+
+  // ---------- الاستطلاعات والأحداث والقوائم في المجموعات ----------
+  private async featureMsg(meId: string, seq: number, kind: string) {
+    const { rows } = await this.db.query(
+      `SELECT m.seq, m.kind, m.conversation_id FROM messages m
+       JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.user_id = $1
+       WHERE m.seq = $2 AND (m.expires_at IS NULL OR m.expires_at > now())`, [meId, seq]);
+    const r = rows[0];
+    if (!r) fail(404, 'الرسالة غير موجودة');
+    if (r.kind !== kind) fail(400, 'طلب غير صالح');
+    return r;
+  }
+
+  @Post('feature/vote')
+  @HttpCode(200)
+  async featureVote(@Req() req: Request, @Body() b: any) {
+    const me = await this.auth.user(req);
+    const seq = Number(b?.seq);
+    const choice = Number(b?.choice);
+    if (!Number.isInteger(seq) || !Number.isInteger(choice) || choice < 0 || choice > 50) fail(400, 'طلب غير صالح');
+    const r = await this.featureMsg(me.id, seq, 'poll');
+    const prev = (await this.db.query('SELECT choice FROM feature_votes WHERE message_seq = $1 AND user_id = $2', [seq, me.id])).rows[0];
+    if (prev && Number(prev.choice) === choice) await this.db.query('DELETE FROM feature_votes WHERE message_seq = $1 AND user_id = $2', [seq, me.id]);
+    else await this.db.query(
+      `INSERT INTO feature_votes(message_seq, user_id, choice) VALUES($1, $2, $3)
+       ON CONFLICT (message_seq, user_id) DO UPDATE SET choice = $3, created_at = now()`, [seq, me.id, choice]);
+    const state = await this.featureState(seq);
+    await this.hub.push(await this.memberIds(r.conversation_id), { type: 'feature', seq, ...state });
+    return state;
+  }
+
+  @Post('feature/item')
+  @HttpCode(200)
+  async featureItem(@Req() req: Request, @Body() b: any) {
+    const me = await this.auth.user(req);
+    const seq = Number(b?.seq);
+    if (!Number.isInteger(seq)) fail(400, 'طلب غير صالح');
+    const r = await this.featureMsg(me.id, seq, 'list');
+    const id = typeof b?.id === 'string' ? b.id : '';
+    if (!/^[A-Za-z0-9_-]{2,40}$/.test(id)) fail(400, 'طلب غير صالح');
+    if (b?.action === 'add') {
+      const cipher = typeof b?.cipher === 'string' ? b.cipher : '';
+      if (!cipher || cipher.length > 60000) fail(400, 'طلب غير صالح');
+      const n = await this.db.query('SELECT count(*)::int AS n FROM feature_items WHERE message_seq = $1', [seq]);
+      if (n.rows[0].n >= 200) fail(400, 'القائمة ممتلئة');
+      await this.db.query(
+        'INSERT INTO feature_items(message_seq, id, cipher, added_by) VALUES($1, $2, $3, $4) ON CONFLICT (message_seq, id) DO NOTHING',
+        [seq, id, cipher, me.id]);
+    } else if (b?.action === 'toggle') {
+      const cur = (await this.db.query('SELECT done FROM feature_items WHERE message_seq = $1 AND id = $2', [seq, id])).rows[0];
+      if (!cur) fail(404, 'غير موجود');
+      await this.db.query(
+        'UPDATE feature_items SET done = NOT done, done_by = CASE WHEN done THEN NULL ELSE $3::uuid END WHERE message_seq = $1 AND id = $2',
+        [seq, id, me.id]);
+    } else if (b?.action === 'delete') {
+      const cur = (await this.db.query(
+        `SELECT i.id, i.added_by, c.title IS NOT NULL AS grp, COALESCE(cm.admin, false) AS admin
+         FROM feature_items i JOIN messages m ON m.seq = i.message_seq JOIN conversations c ON c.id = m.conversation_id
+         LEFT JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.user_id = $3
+         WHERE i.message_seq = $1 AND i.id = $2`, [seq, id, me.id])).rows[0];
+      if (!cur) fail(404, 'غير موجود');
+      if (cur.added_by !== me.id && !(cur.grp && cur.admin)) fail(403, 'لا تملك حذف هذا العنصر');
+      await this.db.query('DELETE FROM feature_items WHERE message_seq = $1 AND id = $2', [seq, id]);
+    } else fail(400, 'طلب غير صالح');
+    const state = await this.featureState(seq);
+    await this.hub.push(await this.memberIds(r.conversation_id), { type: 'feature', seq, ...state });
+    return state;
+  }
+
+  // ---------- فحص الروابط المشبوهة ----------
+  @Get('link/check')
+  async linkCheck(@Req() req: Request, @Query('url') url: string) {
+    const me = await this.auth.user(req);
+    this.auth.limit('link:' + me.id, 180);
+    const raw = typeof url === 'string' ? url.trim().slice(0, 4000) : '';
+    const scan = scanLink(raw);
+    const norm = normalizeUrl(raw) || raw.slice(0, 2000);
+    const reports = norm ? Number((await this.db.query('SELECT count(*)::int AS n FROM link_reports WHERE url = $1', [norm])).rows[0]?.n || 0) : 0;
+    let level = scan.level;
+    const reasons = [...scan.reasons];
+    const sbKey = process.env.SAFE_BROWSING_KEY;
+    if (sbKey && norm && level !== 'dangerous') {
+      try {
+        const r = await fetch('https://safebrowsing.googleapis.com/v4/threatMatches:find?key=' + encodeURIComponent(sbKey), {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(3500),
+          body: JSON.stringify({
+            client: { clientId: 'chatly', clientVersion: '1.6.0' },
+            threatTypes: ['MALWARE', 'SOCIAL_ENGINEERING', 'UNWANTED_SOFTWARE'],
+            platformTypes: ['ANY_PLATFORM'],
+            threatEntries: [{ url: norm }],
+          }),
+        });
+        if (r.ok && ((await r.json()) as any)?.matches?.length) { level = 'dangerous'; reasons.push('safe_browsing'); }
+      } catch { /* الفحص المحلي يبقى كافياً */ }
+    }
+    if (reports >= 3 && level === 'safe') { level = 'suspicious'; reasons.push('reported'); }
+    return { level, reasons, host: scan.host, reports };
+  }
+
+  @Post('link/report')
+  @HttpCode(200)
+  async linkReport(@Req() req: Request, @Body() b: any) {
+    const me = await this.auth.user(req);
+    this.auth.limit('report:' + me.id, 60);
+    const raw = typeof b?.url === 'string' ? b.url.trim().slice(0, 4000) : '';
+    if (!raw) fail(400, 'طلب غير صالح');
+    const norm = normalizeUrl(raw) || raw.slice(0, 2000);
+    const reason = String(b?.reason ?? '').replace(/[^\w:-]/g, '').slice(0, 40);
+    await this.db.query(
+      `INSERT INTO link_reports(url, reporter, reason) VALUES($1, $2, $3)
+       ON CONFLICT (url, reporter) DO UPDATE SET reason = $3, created_at = now()`, [norm, me.id, reason]);
+    const reports = Number((await this.db.query('SELECT count(*)::int AS n FROM link_reports WHERE url = $1', [norm])).rows[0]?.n || 0);
+    return { ok: true, reports };
+  }
+
+  // ---------- المناسبات وأعياد الميلاد ----------
+  @Get('occasions')
+  async occasions(@Req() req: Request) {
+    const me = await this.auth.user(req);
+    const now = new Date();
+    const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    const daysUntil = (m: number, d: number) => {
+      for (const y of [now.getUTCFullYear(), now.getUTCFullYear() + 1]) {
+        const diff = Math.round((Date.UTC(y, m - 1, d) - todayUtc) / 86400000);
+        if (diff >= 0) return diff;
+      }
+      return 999;
+    };
+    const items: any[] = [];
+    const fr = await this.db.query(
+      `SELECT u.username, u.display_name AS name, u.birthday FROM friendships f
+       JOIN users u ON u.id = CASE WHEN f.a = $1 THEN f.b ELSE f.a END
+       WHERE f.accepted AND (f.a = $1 OR f.b = $1) AND u.birthday IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM blocks k WHERE (k.a = $1 AND k.b = u.id) OR (k.b = $1 AND k.a = u.id))`, [me.id]);
+    for (const r of fr.rows) {
+      const bd = dateStr(r.birthday);
+      if (!bd) continue;
+      const m = Number(bd.slice(5, 7)), d = Number(bd.slice(8, 10));
+      const inDays = daysUntil(m, d);
+      if (inDays <= 30) items.push({
+        key: 'bday:' + r.username, type: 'birthday', username: r.username, name: r.name || r.username,
+        date: String(m).padStart(2, '0') + '-' + String(d).padStart(2, '0'), inDays, today: inDays === 0,
+      });
+    }
+    for (const o of FIXED_OCCASIONS) {
+      const inDays = daysUntil(o.month, o.day);
+      if (inDays <= 30) items.push({
+        key: o.key, type: 'occasion', date: String(o.month).padStart(2, '0') + '-' + String(o.day).padStart(2, '0'), inDays, today: inDays === 0,
+      });
+    }
+    items.sort((a, b) => a.inDays - b.inDays || a.key.localeCompare(b.key));
+    return { today: dateStr(now) || '', items };
+  }
+
+  // ---------- الرسائل المجدولة ----------
+  @Get('schedule')
+  async scheduled(@Req() req: Request) {
+    const me = await this.auth.user(req);
+    const { rows } = await this.db.query(
+      `SELECT s.id::int, s.client_id::text AS "clientId", s.body, s.kind, s.silent, s.send_at AS "sendAt",
+              CASE WHEN c.title IS NOT NULL THEN c.id::text ELSE NULL END AS "group", c.title,
+              CASE WHEN c.title IS NULL THEN (SELECT u.username FROM conversation_members cm JOIN users u ON u.id = cm.user_id
+                WHERE cm.conversation_id = c.id AND cm.user_id <> s.sender_id LIMIT 1) ELSE NULL END AS "to"
+       FROM scheduled_messages s JOIN conversations c ON c.id = s.conversation_id
+       WHERE s.sender_id = $1 AND s.sent_at IS NULL ORDER BY s.send_at`, [me.id]);
+    return rows;
+  }
+
+  @Post('schedule')
+  @HttpCode(200)
+  async schedule(@Req() req: Request, @Body() b: any) {
+    const me = await this.auth.user(req);
+    this.auth.limit('sched:' + me.id, 120);
+    if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(b?.clientId)) fail(400, 'clientId غير صالح');
+    const body = typeof b?.body === 'string' ? b.body.trim() : '';
+    if (!body || body.length > this.maxBody(body)) fail(400, 'الرسالة فارغة أو طويلة جداً');
+    const at = typeof b?.sendAt === 'number' ? b.sendAt : Date.parse(String(b?.sendAt ?? ''));
+    if (!Number.isFinite(at) || at <= Date.now()) fail(400, 'وقت الإرسال يجب أن يكون في المستقبل');
+    const fk = SCHED_KINDS.includes(b?.kind) ? String(b.kind) : null;
+    const silent = b?.silent === true;
+    let conv: string;
+    if (b?.group) {
+      conv = (await this.group(req, b.group)).id;
+    } else {
+      if (fk) fail(400, 'طلب غير صالح');
+      const { other, key } = await this.pair(req, b?.to);
+      if (!(await this.friends(me.id, other.id))) fail(403, 'أضفه صديقاً أولاً');
+      conv = (await this.ensureDirect(me, other, key)).id;
+    }
+    const n = await this.db.query('SELECT count(*)::int AS n FROM scheduled_messages WHERE sender_id = $1 AND sent_at IS NULL', [me.id]);
+    if (n.rows[0].n >= 100) fail(400, 'الحد الأقصى 100 رسالة مجدولة');
+    const r = (await this.db.query(
+      `INSERT INTO scheduled_messages(sender_id, conversation_id, client_id, body, kind, silent, send_at) VALUES($1, $2, $3, $4, $5, $6, $7)
+       ON CONFLICT (sender_id, client_id) DO UPDATE SET body = $4, kind = $5, silent = $6, send_at = $7, sent_at = NULL
+       WHERE scheduled_messages.sent_at IS NULL
+       RETURNING id::int`, [me.id, conv, b.clientId, body, fk, silent, new Date(at)])).rows[0];
+    if (!r) fail(409, 'أُرسلت هذه الرسالة بالفعل');
+    return { id: r.id, sendAt: new Date(at) };
+  }
+
+  @Post('schedule/cancel')
+  @HttpCode(200)
+  async cancelScheduled(@Req() req: Request, @Body() b: any) {
+    const me = await this.auth.user(req);
+    const id = Number(b?.id);
+    if (!Number.isInteger(id)) fail(400, 'طلب غير صالح');
+    const r = await this.db.query('DELETE FROM scheduled_messages WHERE id = $1 AND sender_id = $2 AND sent_at IS NULL RETURNING 1', [id, me.id]);
+    if (!r.rows[0]) fail(404, 'غير موجود');
+    return {};
+  }
+
+  // يرسل الرسائل المجدولة المستحقة (يُستدعى دورياً، وقابلاً للاستدعاء في الاختبارات)
+  async dispatchDue(): Promise<number> {
+    if (this.dispatching) return 0;
+    this.dispatching = true;
+    let sent = 0;
+    try {
+      const { rows } = await this.db.query(
+        `SELECT s.id, s.sender_id, s.conversation_id, s.client_id::text AS client_id, s.body, s.kind, s.silent,
+                c.title, c.ttl_seconds
+         FROM scheduled_messages s JOIN conversations c ON c.id = s.conversation_id
+         WHERE s.sent_at IS NULL AND s.send_at <= now() ORDER BY s.send_at LIMIT 50`);
+      for (const s of rows) {
+        try {
+          const members = await this.db.query(
+            `SELECT u.id, u.username, u.display_name FROM conversation_members cm JOIN users u ON u.id = cm.user_id WHERE cm.conversation_id = $1`, [s.conversation_id]);
+          const sender = members.rows.find((m) => m.id === s.sender_id);
+          const others = members.rows.filter((m) => m.id !== s.sender_id);
+          const isGroup = !!s.title;
+          let allowed = !!sender && (isGroup || others.length > 0);
+          if (allowed && !isGroup && others.length) {
+            allowed = (await this.db.query(
+              'SELECT 1 FROM friendships WHERE accepted AND ((a = $1 AND b = $2) OR (a = $2 AND b = $1))', [s.sender_id, others[0].id])).rows.length > 0;
+          }
+          if (!allowed) {
+            await this.db.query('UPDATE scheduled_messages SET sent_at = now() WHERE id = $1', [s.id]);
+            continue;
+          }
+          const ttl = Number(s.ttl_seconds) || 0;
+          const expires = ttl > 0 ? new Date(Date.now() + ttl * 1000) : null;
+          const added = await this.db.query(
+            `INSERT INTO messages(conversation_id, sender_id, client_id, body, kind, silent, expires_at) VALUES($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (sender_id, client_id) DO NOTHING RETURNING seq::int`,
+            [s.conversation_id, s.sender_id, s.client_id, s.body, s.kind ?? null, !!s.silent, expires]);
+          await this.db.query('UPDATE scheduled_messages SET sent_at = now() WHERE id = $1', [s.id]);
+          if (!added.rows[0]) continue;
+          sent++;
+          const msg: any = {
+            seq: added.rows[0].seq, clientId: s.client_id, sender: sender.username,
+            to: isGroup ? undefined : others[0]?.username, group: isGroup ? s.conversation_id : undefined,
+            body: s.body, kind: s.kind ?? null, silent: !!s.silent, at: new Date(), reply: null, replyTo: null, reactions: [], scheduled: true,
+            ...(FEATURE_KINDS.includes(s.kind) ? { votes: [], items: [] } : {}),
+          };
+          await this.hub.push(members.rows.map((m) => m.id), msg);
+          void this.notifyMessage(others.map((m) => m.id), msg, sender, isGroup ? { id: s.conversation_id, title: s.title } : null, undefined);
+        } catch { /* نتجاوز الصف المعطوب ولا نوقف البقية */ }
+      }
+    } finally {
+      this.dispatching = false;
+    }
+    return sent;
   }
 
   // ---------- Web Push ----------

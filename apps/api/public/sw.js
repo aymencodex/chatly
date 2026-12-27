@@ -1,5 +1,5 @@
 // Chatly Service Worker: PWA offline shell + Web Push (يعمل على آيفون PWA وأندرويد وكروم)
-const CACHE = 'chatly-v1.5.1';
+const CACHE = 'chatly-v1.6.0';
 const SHELL = ['/app', '/e2e.js', '/logo.png', '/icon-192.png', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {

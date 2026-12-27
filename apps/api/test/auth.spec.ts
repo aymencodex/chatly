@@ -27,7 +27,7 @@ it('register, verify, login, logout and failure cases', async () => {
   const res = await http.post('/auth/login').send(user).expect(200);
   const cookie = res.headers['set-cookie'][0];
   expect(cookie).toContain('HttpOnly');
-  await http.get('/auth/me').expect(200, { email: user.email, username: null, name: null });
+  await http.get('/auth/me').expect(200, { email: user.email, username: null, name: null, birthday: null });
   await http.post('/auth/profile').send({ username: 'A!', name: 'x' }).expect(400);
   await http.post('/auth/profile').send({ username: 'aymen', name: 'Aymen' }).expect(200);
   await http.post('/auth/password/change').send({ password: 'wrongpass1', newPassword: 'newpass123' }).expect(400);

@@ -113,6 +113,21 @@ export class MediaController {
     await send(this.db, req, res, rows[0].avatar);
   }
 
+  // صورة الحالة: لصاحبها أو لأصدقائه المسموح لهم فقط وخلال 24 ساعة
+  @Get('status/:id')
+  async statusMedia(@Req() req: Request, @Param('id') id: string, @Res() res: Response) {
+    const me = await this.auth.user(req);
+    const { rows } = await this.db.query(
+      `SELECT s.media FROM statuses s WHERE s.id::text = $1 AND s.expires_at > now() AND (
+         s.user_id = $2 OR (
+           EXISTS (SELECT 1 FROM friendships f WHERE f.accepted AND ((f.a = s.user_id AND f.b = $2) OR (f.b = s.user_id AND f.a = $2)))
+           AND (s.audience = 'friends' OR EXISTS (SELECT 1 FROM close_friends cf WHERE cf.user_id = s.user_id AND cf.friend_id = $2))
+           AND NOT EXISTS (SELECT 1 FROM blocks k WHERE (k.a = $2 AND k.b = s.user_id) OR (k.b = $2 AND k.a = s.user_id))
+         )
+       )`, [id, me.id]);
+    await send(this.db, req, res, rows[0]?.media);
+  }
+
   // المرفق لا يراه إلا عضو في المحادثة
   @Get('file/:id')
   async get(@Req() req: Request, @Param('id') id: string, @Res() res: Response) {

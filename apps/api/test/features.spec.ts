@@ -157,11 +157,13 @@ it('supports Chatly 1.5: multi-device E2E, messaging controls, groups, TTL, call
   // ---------- 3) إعدادات المحادثة (كتم/تثبيت/أرشفة) ----------
   await ali.http.post('/chat/prefs').send({ conv: '' }).expect(400);
   const p1 = await sara.http.post('/chat/prefs').send({ conv: 'ali', muted: true }).expect(200);
-  expect(p1.body).toEqual({ conv: 'ali', muted: true, pinned: false, archived: false });
-  const p2 = await sara.http.post('/chat/prefs').send({ conv: 'ali', pinned: true }).expect(200);
-  expect(p2.body).toEqual({ conv: 'ali', muted: true, pinned: true, archived: false });
+  expect(p1.body).toEqual({ conv: 'ali', muted: true, pinned: false, archived: false, theme: '' });
+  const p2 = await sara.http.post('/chat/prefs').send({ conv: 'ali', pinned: true, theme: 'ocean' }).expect(200);
+  expect(p2.body).toEqual({ conv: 'ali', muted: true, pinned: true, archived: false, theme: 'ocean' });
+  await sara.http.post('/chat/prefs').send({ conv: 'ali', theme: 'rainbow' }).expect(400);
   expect((await sara.http.get('/chat/prefs').expect(200)).body.find((x: any) => x.conv === 'ali'))
-    .toEqual({ conv: 'ali', muted: true, pinned: true, archived: false });
+    .toEqual({ conv: 'ali', muted: true, pinned: true, archived: false, theme: 'ocean' });
+  await sara.http.post('/chat/prefs').send({ conv: 'ali', theme: '' }).expect(200);
 
   // ---------- 4) المجموعات: دعوة، مفاتيح، e2e، صورة، إدارة ----------
   const gid = (await ali.http.post('/chat/groups').send({ title: 'فريق', members: ['sara'] }).expect(200)).body.id;

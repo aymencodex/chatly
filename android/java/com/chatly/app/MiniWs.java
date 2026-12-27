@@ -124,7 +124,7 @@ final class MiniWs {
         "Sec-WebSocket-Key: " + key + "\r\n" +
         "Sec-WebSocket-Version: 13\r\n" +
         "Origin: https://" + host + "\r\n" +
-        "User-Agent: ChatlyAndroid/1.5.1\r\n" +
+        "User-Agent: ChatlyAndroid/1.6.0\r\n" +
         "Cookie: " + cookie + "\r\n\r\n";
     out.write(req.getBytes(StandardCharsets.UTF_8));
     out.flush();

@@ -22,7 +22,7 @@ it('serves the landing page, auth pages, manifest, version and download links', 
   expect(landing.text).toContain('أيمن');
   expect(landing.text).not.toContain('سارة');
   expect(landing.text).toContain('/qr.png');
-  expect(landing.text).toContain('1.5.1');
+  expect(landing.text).toContain('1.6.0');
   expect(landing.text).toContain('id="trust"');
   expect(landing.text).toContain('id="sha-win"');
   expect(landing.text).toContain('id="sha-apk"');
@@ -37,7 +37,11 @@ it('serves the landing page, auth pages, manifest, version and download links', 
   expect(appPage.text).toContain('seal2'); // تشفير متعدد الأجهزة
   expect(appPage.text).toContain("'/chat/prefs'");
   expect(appPage.text).toContain('enablePush');
-  expect(appPage.text).toContain("const VERSION='1.5.1'");
+  expect(appPage.text).toContain("const VERSION='1.6.0'");
+  expect(appPage.text).toContain("'/chat/statuses'");
+  expect(appPage.text).toContain("'/chat/schedule'");
+  expect(appPage.text).toContain("'/chat/drafts'");
+  expect(appPage.text).toContain("'/chat/link/check?url='");
   expect(appPage.text).toContain('DESK.onUpdate(showDesktopUpdate)');
   expect(appPage.text).toContain('AND.downloadUpdate');
   expect(appPage.text).toContain('DESK?.installUpdate');
@@ -47,6 +51,7 @@ it('serves the landing page, auth pages, manifest, version and download links', 
   expect(sw.headers['content-type']).toContain('javascript');
   expect(sw.text).toContain('addEventListener');
   expect(sw.text).toContain('push');
+  expect(sw.text).toContain("chatly-v1.6.0");
   const qr = await http.get('/qr.png').expect(200);
   expect(qr.headers['content-type']).toContain('image/png');
   expect(qr.body.length).toBeGreaterThan(100);
@@ -71,21 +76,21 @@ it('serves the landing page, auth pages, manifest, version and download links', 
 
   const health = await http.get('/health').expect(200);
   expect(health.body.status).toBe('ok');
-  expect(health.body.version).toBe('1.5.1');
+  expect(health.body.version).toBe('1.6.0');
   const version = await http.get('/version').expect(200);
-  expect(version.body.version).toBe('1.5.1');
-  expect(version.body.android).toBe('1.5.1');
-  expect(version.body.androidCode).toBe(4);
-  expect(version.body.windows).toBe('1.5.1');
+  expect(version.body.version).toBe('1.6.0');
+  expect(version.body.android).toBe('1.6.0');
+  expect(version.body.androidCode).toBe(5);
+  expect(version.body.windows).toBe('1.6.0');
   // بيانات التحديث التلقائي تطابق الملفات الفعلية (الحجم + SHA-256)
   expect(version.body.files.windows).toEqual({
-    version: '1.5.1', url: '/download/windows', size: winSize, sha256: winHash,
+    version: '1.6.0', url: '/download/windows', size: winSize, sha256: winHash,
   });
   expect(version.body.files.android).toEqual({
-    version: '1.5.1', code: 4, url: '/download/android', size: apkSize, sha256: apkHash,
+    version: '1.6.0', code: 5, url: '/download/android', size: apkSize, sha256: apkHash,
   });
   expect(Array.isArray(version.body.changelog)).toBe(true);
-  expect(version.body.changelog[0].version).toBe('1.5.1');
+  expect(version.body.changelog[0].version).toBe('1.6.0');
   expect(version.body.changelog[0].items.length).toBeGreaterThan(0);
 
   await app.close();

@@ -11,10 +11,10 @@ import { PushService } from './push';
 const root = process.cwd();
 const file = (...parts: string[]) => join(root, 'public', ...parts);
 
-export const APP_VERSION = '1.5.1';
-export const ANDROID_VERSION = '1.5.1';
-export const ANDROID_CODE = 4;
-export const WINDOWS_VERSION = '1.5.1';
+export const APP_VERSION = '1.6.0';
+export const ANDROID_VERSION = '1.6.0';
+export const ANDROID_CODE = 5;
+export const WINDOWS_VERSION = '1.6.0';
 
 type FileMeta = { version: string; code?: number; url: string; size: number; sha256: string };
 const metaCache: Record<string, FileMeta> = {};
@@ -35,6 +35,16 @@ function fileMeta(name: string, version: string, url: string, code?: number): Fi
 }
 
 export const CHANGELOG = [
+  { version: '1.6.0', title: 'Chatly 1.6 — حالات، محفوظات، ذكاء بالدارجة وحماية من الروابط', items: [
+    'الحالات (Stories) لمدة 24 ساعة مع دائرة الأصدقاء المقربين ومتابعة من شاهدها',
+    'الرسائل المحفوظة (Saved Messages) في محادثة خاصة بك، ومسودات محفوظة في السحابة ومشفرة طرفاً لطرف',
+    'ثيمات للمحادثات وتأثيرات كلمات محلية على الرسائل',
+    'استطلاعات رأي وأحداث وقوائم مشتركة داخل المجموعات',
+    'وضع توفير البيانات «2G» لاستهلاك أقل للإنترنت',
+    'دارجة AI: ترجمة بين الدارجة الجزائرية والفصحى والفرنسية والإنجليزية، تفريغ صوتي مترجم، ردود ذكية بالدارجة',
+    'ماسح الروابط المشبوهة والتصيّد مع تحذير قبل الفتح وإمكانية الإبلاغ',
+    'تذكيرات أعياد الميلاد والمناسبات الوطنية، ورسائل مجدولة ورسائل صامتة 🌙',
+  ] },
   { version: '1.5.1', title: 'Chatly 1.5.1 — تحديثات تلقائية وأمان أقوى', items: [
     'تحديث تلقائي داخل التطبيق: تطبيق Windows يُنزّل التحديث في الخلفية ويتحقق من بصمة SHA-256 ثم يثبّته بضغطة «تحديث الآن» ويعيد تشغيل نفسه',
     'تطبيق الأندرويد يكتشف التحديث الجديد داخل التطبيق ويُنزّله ويفتح شاشة التثبيت مباشرة دون تحميل يدوي',

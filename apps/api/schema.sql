@@ -104,3 +104,68 @@ CREATE TABLE IF NOT EXISTS push_subs (
   auth text NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS kv (k text PRIMARY KEY, v text NOT NULL);
+
+-- Chatly 1.6: statuses, saved messages, drafts, themes, polls/events/lists, link guard, reminders, scheduled/silent messages
+ALTER TABLE users ADD COLUMN IF NOT EXISTS birthday date;
+ALTER TABLE chat_prefs ADD COLUMN IF NOT EXISTS theme text NOT NULL DEFAULT '';
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS silent boolean NOT NULL DEFAULT false;
+CREATE TABLE IF NOT EXISTS statuses (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  text text NOT NULL DEFAULT '',
+  bg text NOT NULL DEFAULT 'a',
+  media text,
+  audience text NOT NULL DEFAULT 'friends',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  expires_at timestamptz NOT NULL DEFAULT now() + interval '24 hours');
+CREATE INDEX IF NOT EXISTS statuses_user ON statuses(user_id, created_at);
+CREATE TABLE IF NOT EXISTS status_views (
+  status_id uuid NOT NULL REFERENCES statuses(id) ON DELETE CASCADE,
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (status_id, user_id));
+CREATE TABLE IF NOT EXISTS close_friends (
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  friend_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  PRIMARY KEY (user_id, friend_id));
+CREATE TABLE IF NOT EXISTS drafts (
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  conv text NOT NULL,
+  body text NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, conv));
+CREATE TABLE IF NOT EXISTS feature_votes (
+  message_seq bigint NOT NULL REFERENCES messages(seq) ON DELETE CASCADE,
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  choice int NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (message_seq, user_id));
+CREATE TABLE IF NOT EXISTS feature_items (
+  message_seq bigint NOT NULL REFERENCES messages(seq) ON DELETE CASCADE,
+  id text NOT NULL,
+  cipher text NOT NULL,
+  added_by uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  done boolean NOT NULL DEFAULT false,
+  done_by uuid REFERENCES users(id) ON DELETE SET NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (message_seq, id));
+CREATE TABLE IF NOT EXISTS link_reports (
+  id bigserial PRIMARY KEY,
+  url text NOT NULL,
+  reporter uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  reason text NOT NULL DEFAULT '',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (url, reporter));
+CREATE TABLE IF NOT EXISTS scheduled_messages (
+  id bigserial PRIMARY KEY,
+  sender_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  conversation_id uuid NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  client_id uuid NOT NULL,
+  body text NOT NULL,
+  kind text,
+  silent boolean NOT NULL DEFAULT false,
+  send_at timestamptz NOT NULL,
+  sent_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (sender_id, client_id));
+CREATE INDEX IF NOT EXISTS scheduled_due ON scheduled_messages(send_at);
