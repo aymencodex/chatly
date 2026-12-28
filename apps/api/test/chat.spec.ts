@@ -103,11 +103,72 @@ it('delivers in real time, stores once, rejects strangers', async () => {
   expect((await ali.http.get('/chat/notifications')).body).toHaveLength(notes.length); // لا يحذف إشعار غيره
   await ali.http.post('/chat/notifications').send({ action: 'delete' }).expect(200);
   expect((await ali.http.get('/chat/notifications')).body).toEqual([]);
+  // ---------- المساعد الذكي: شخصية، مرفقات، وضع المكالمة الصوتية ----------
   delete process.env.GEMINI_API_KEY;
   await ali.http.post('/chat/bot').send({ messages: [{ role: 'user', content: 'hi' }] }).expect(503);
+  await ali.http.post('/chat/bot').send({ messages: [] }).expect(400);
+  // رفع المرفقات: يتحقق من المحتوى الفعلي لا من الترويسة
+  const png = Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.alloc(32)]);
+  const upImg = await ali.http.post('/chat/bot/upload?name=photo.png').set('Content-Type', 'application/octet-stream').send(png).expect(200);
+  expect(upImg.body).toMatchObject({ kind: 'image', mime: 'image/png', name: 'photo.png', size: png.length });
+  expect(upImg.body.id).toMatch(/^bf_[a-f0-9]{24}$/);
+  const upTxt = await ali.http.post('/chat/bot/upload?name=notes.txt&type=text/plain').set('Content-Type', 'application/octet-stream').send(Buffer.from('مرحبا من الملف')).expect(200);
+  expect(upTxt.body).toMatchObject({ kind: 'text', mime: 'text/plain' });
+  // حاوية MP4: الترويسة الصوتية تُعامل كصوت والفيديو كفيديو
+  const mp4 = Buffer.concat([Buffer.from('00000018667479706d703432', 'hex'), Buffer.alloc(32)]);
+  const upM4a = await ali.http.post('/chat/bot/upload?name=voice.mp4&type=audio/mp4').set('Content-Type', 'application/octet-stream').send(mp4).expect(200);
+  expect(upM4a.body).toMatchObject({ kind: 'audio', mime: 'audio/mp4' });
+  const upMp4 = await ali.http.post('/chat/bot/upload?name=clip.mp4&type=video/mp4').set('Content-Type', 'application/octet-stream').send(mp4).expect(200);
+  expect(upMp4.body).toMatchObject({ kind: 'video', mime: 'video/mp4' });
+  await ali.http.post('/chat/bot/upload?name=x.bin').set('Content-Type', 'application/octet-stream').send(Buffer.from('<html>hi</html>')).expect(415);
+  await ali.http.post('/chat/bot/upload?name=x.jpg').set('Content-Type', 'application/octet-stream').expect(400);
+
   process.env.GEMINI_API_KEY = 'test-key';
-  const fake = jest.spyOn(global, 'fetch').mockResolvedValue(new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] })));
+  let botBody: any = null;
+  let calls = 0;
+  const fake = jest.spyOn(global, 'fetch').mockImplementation(async (_url: any, init: any) => {
+    calls++;
+    botBody = JSON.parse(String(init.body));
+    return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'ok' }] } }] }));
+  });
   await ali.http.post('/chat/bot').send({ messages: [{ role: 'user', content: 'hi' }] }).expect(200, { reply: 'ok' });
+  // الشخصية: من صنع المبرمج أيمن، مع تاريخ اليوم وليس نموذجاً تجارياً
+  const sys = botBody.systemInstruction.parts[0].text;
+  expect(sys).toContain('Aymen');
+  expect(sys).toContain('created');
+  expect(sys).not.toContain('You are Gemini');
+  expect(botBody.contents.at(-1)).toEqual({ role: 'user', parts: [{ text: 'hi' }] });
+  // صورة + ملف نصي + تاريخ المحادثة في طلب أصلي واحد
+  await ali.http.post('/chat/bot').send({
+    messages: [{ role: 'user', content: 'سؤال سابق' }, { role: 'assistant', content: 'جواب' }, { role: 'user', content: 'شنو في الصورة والملف؟' }],
+    attachments: [upImg.body.id, upTxt.body.id],
+  }).expect(200, { reply: 'ok' });
+  expect(botBody.contents).toHaveLength(3);
+  const lastParts = botBody.contents[2].parts;
+  expect(lastParts[0]).toEqual({ text: 'شنو في الصورة والملف؟' });
+  expect(lastParts[1].inline_data.mime_type).toBe('image/png');
+  expect(Buffer.from(lastParts[1].inline_data.data, 'base64').subarray(0, 4).toString('hex')).toBe('89504e47');
+  expect(lastParts[2].text).toContain('مرحبا من الملف');
+  // وضع المكالمة الصوتية: إجابة قصيرة منطوقة
+  await ali.http.post('/chat/bot').send({ messages: [{ role: 'user', content: 'سلام' }], voice: true }).expect(200, { reply: 'ok' });
+  expect(botBody.systemInstruction.parts[0].text).toContain('VOICE CALL MODE');
+  expect(botBody.generationConfig.maxOutputTokens).toBe(600);
+  // مرفق مستخدم آخر مرفوض
+  await sara.http.post('/chat/bot').send({ messages: [{ role: 'user', content: 'hi' }], attachments: [upImg.body.id] }).expect(400);
+  await ali.http.post('/chat/bot').send({ messages: [{ role: 'user', content: 'hi' }], attachments: ['bf_000000000000000000000000'] }).expect(400);
+  // حصة منتهية على كل النماذج → 429
+  fake.mockImplementation(async () => new Response(JSON.stringify({ error: { message: 'quota exceeded' } }), { status: 429 }));
+  await ali.http.post('/chat/bot').send({ messages: [{ role: 'user', content: 'hi' }] }).expect(429);
+  // النموذج الأول غير متاح (404) → يعمل النموذج البديل تلقائياً
+  calls = 0;
+  fake.mockImplementation(async () => {
+    calls++;
+    return calls === 1
+      ? new Response(JSON.stringify({ error: { message: 'models/foo is not found' } }), { status: 404 })
+      : new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'backup' }] } }] }));
+  });
+  await ali.http.post('/chat/bot').send({ messages: [{ role: 'user', content: 'hi' }] }).expect(200, { reply: 'backup' });
+  expect(calls).toBeGreaterThan(1);
   fake.mockRestore();
   ws.close();
   await app.close();

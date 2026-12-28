@@ -56,6 +56,11 @@ CREATE TABLE IF NOT EXISTS notifications (
   read boolean NOT NULL DEFAULT false,
   created_at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS public_keys (user_id uuid PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, key text NOT NULL);
+-- Chatly 1.6.x: صندوق مفاتيح مشفر بكلمة المرور (لا يستطيع الخادم فتحه) + مسح المحادثة لكل مستخدم
+CREATE TABLE IF NOT EXISTS key_boxes (
+  user_id uuid PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  blob text NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS files (id uuid PRIMARY KEY, owner uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE, data bytea NOT NULL);
 
 -- Chatly 1.5: multi-device E2E, messaging, management, calls, push
@@ -108,6 +113,7 @@ CREATE TABLE IF NOT EXISTS kv (k text PRIMARY KEY, v text NOT NULL);
 -- Chatly 1.6: statuses, saved messages, drafts, themes, polls/events/lists, link guard, reminders, scheduled/silent messages
 ALTER TABLE users ADD COLUMN IF NOT EXISTS birthday date;
 ALTER TABLE chat_prefs ADD COLUMN IF NOT EXISTS theme text NOT NULL DEFAULT '';
+ALTER TABLE chat_prefs ADD COLUMN IF NOT EXISTS cleared_at timestamptz;
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS silent boolean NOT NULL DEFAULT false;
 CREATE TABLE IF NOT EXISTS statuses (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),

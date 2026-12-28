@@ -3,8 +3,10 @@ const E2E = (() => {
   const s = () => globalThis.crypto.subtle, enc = new TextEncoder(), dec = new TextDecoder();
   const b64 = (b) => btoa(String.fromCharCode(...new Uint8Array(b)));
   const raw = (t) => Uint8Array.from(atob(t), (c) => c.charCodeAt(0));
+  const rand = (n) => globalThis.crypto.getRandomValues(new Uint8Array(n));
+  // المفتاح الخاص قابل للتصدير فقط ليُغلَّف بكلمة مرور صاحب الحساب داخل صندوق المفاتيح
   async function generate() {
-    const pair = await s().generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+    const pair = await s().generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
     return { privateKey: pair.privateKey, pub: b64(await s().exportKey('raw', pair.publicKey)) };
   }
   async function derive(privateKey, peer, from, to) {
@@ -33,7 +35,7 @@ const E2E = (() => {
     return Array.from({ length: 6 }, (_, i) => String((h[i * 2] << 8) | h[i * 2 + 1]).padStart(5, '0')).join(' ');
   }
 
-  // ---- e2e2: تشفير متعدد الأجهزة (لكل جهاز مفتاحه الخاص) ----
+  // ---- e2e2: تشفير متعدد الأجهزة (نفس مفتاح الحساب على كل أجهزة المستخدم) ----
   // يُشفَّر النص بمفتاح محتوى عشوائي AES-256-GCM، ثم يُغلَّف مفتاح المحتوى لكل جهاز مستقبِل عبر ECDH.
   async function derive2(privateKey, peerPub, fromPub, toPub, deviceId) {
     const pub = await s().importKey('raw', raw(peerPub), { name: 'ECDH', namedCurve: 'P-256' }, false, []);
@@ -60,17 +62,70 @@ const E2E = (() => {
     }
     return 'e2e2:' + btoa(JSON.stringify({ f: me.deviceId || '', p: me.pub, i: b64(iv), c: b64(ct), k }));
   }
+  // يجرّب أولاً مدخل جهازي، ثم كل المداخل الأخرى: أي جهاز يملك نفس مفتاح الحساب يقرأ الرسالة
+  // حتى لو أُرسلت قبل تسجيل هذا الجهاز (نفس المفتاح الخاص، معرّف جهاز مختلف).
+  // me قد يحمل حلقة مفاتيح الحساب: ring (مفاتيح أساسية) و legacy (مفاتيح قديمة غير قابلة للتصدير).
   async function open2(me, deviceId, body, id) {
     let o;
     try { o = JSON.parse(atob(body.slice(5))); } catch { throw new Error('bad'); }
-    if (!o || typeof o.p !== 'string' || !o.k || typeof o.k[deviceId] !== 'string') throw new Error('nodevice');
-    const [wiv, wct] = o.k[deviceId].split('.');
-    const wrap = await derive2(me.privateKey, o.p, o.p, me.pub, deviceId);
-    const ck = await s().decrypt({ name: 'AES-GCM', iv: raw(wiv), additionalData: enc.encode('chatly-wrap|' + deviceId + '|' + id) }, wrap, raw(wct));
-    const ckey = await s().importKey('raw', ck, 'AES-GCM', false, ['decrypt']);
-    const plain = await s().decrypt({ name: 'AES-GCM', iv: raw(o.i), additionalData: enc.encode('chatly-e2e-v2|' + o.f + '|' + id) }, ckey, raw(o.c));
-    return { text: dec.decode(plain), peer: o.p, device: o.f };
+    if (!o || typeof o.p !== 'string' || !o.k || typeof o.k !== 'object') throw new Error('nodevice');
+    const keys = [];
+    const add = (k) => { if (k && k.privateKey && typeof k.pub === 'string' && !keys.some((x) => x.pub === k.pub)) keys.push(k); };
+    add(me);
+    for (const k of Array.isArray(me.ring) ? me.ring : []) add(k);
+    for (const k of Array.isArray(me.legacy) ? me.legacy : []) add(k);
+    const order = typeof o.k[deviceId] === 'string' ? [deviceId, ...Object.keys(o.k).filter((x) => x !== deviceId)] : Object.keys(o.k);
+    let last = null;
+    for (const did of order) {
+      const val = o.k[did];
+      if (typeof val !== 'string') continue;
+      const [wiv, wct] = val.split('.');
+      if (!wiv || !wct) continue;
+      for (const k of keys) {
+        try {
+          const wrap = await derive2(k.privateKey, o.p, o.p, k.pub, did);
+          const ck = await s().decrypt({ name: 'AES-GCM', iv: raw(wiv), additionalData: enc.encode('chatly-wrap|' + did + '|' + id) }, wrap, raw(wct));
+          const ckey = await s().importKey('raw', ck, 'AES-GCM', false, ['decrypt']);
+          const plain = await s().decrypt({ name: 'AES-GCM', iv: raw(o.i), additionalData: enc.encode('chatly-e2e-v2|' + o.f + '|' + id) }, ckey, raw(o.c));
+          return { text: dec.decode(plain), peer: o.p, device: o.f };
+        } catch (e) { last = e; }
+      }
+    }
+    throw last || new Error('nodevice');
   }
-  return { generate, seal, open, code, seal2, open2 };
+
+  // ---- صندوق مفاتيح الحساب: يغلّف مفاتيح الجهاز بكلمة المرور (PBKDF2 + AES-GCM) ----
+  const KDF_ITER = 150000, BOX_AAD = enc.encode('chatly-keybox-v1');
+  async function kdf(password, salt, iterations) {
+    const base = await s().importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveKey']);
+    return s().deriveKey({ name: 'PBKDF2', salt, iterations, hash: 'SHA-256' }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  }
+  async function wrapKey(keys, password) {
+    const salt = rand(16), iv = rand(12), items = [];
+    for (const k of keys || []) {
+      if (!k || !k.privateKey || typeof k.pub !== 'string') continue;
+      items.push({ pub: k.pub, pkcs8: b64(await s().exportKey('pkcs8', k.privateKey)) });
+    }
+    if (!items.length) throw new Error('empty');
+    const key = await kdf(password, salt, KDF_ITER);
+    const ct = await s().encrypt({ name: 'AES-GCM', iv, additionalData: BOX_AAD }, key, enc.encode(JSON.stringify({ keys: items })));
+    return { v: 1, it: KDF_ITER, salt: b64(salt), iv: b64(iv), ct: b64(ct) };
+  }
+  async function unwrapKey(box, password) {
+    if (!box || typeof box !== 'object' || typeof box.salt !== 'string' || typeof box.iv !== 'string' || typeof box.ct !== 'string') throw new Error('box');
+    const it = Math.min(600000, Math.max(10000, Number(box.it) || KDF_ITER));
+    const key = await kdf(password, raw(box.salt), it);
+    const plain = await s().decrypt({ name: 'AES-GCM', iv: raw(box.iv), additionalData: BOX_AAD }, key, raw(box.ct));
+    const data = JSON.parse(dec.decode(plain));
+    const out = [];
+    for (const k of Array.isArray(data && data.keys) ? data.keys : []) {
+      if (!k || typeof k.pub !== 'string' || typeof k.pkcs8 !== 'string') continue;
+      const privateKey = await s().importKey('pkcs8', raw(k.pkcs8), { name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+      out.push({ privateKey, pub: k.pub });
+    }
+    if (!out.length) throw new Error('empty');
+    return out;
+  }
+  return { generate, seal, open, code, seal2, open2, wrapKey, unwrapKey };
 })();
 if (typeof module !== 'undefined') module.exports = E2E;

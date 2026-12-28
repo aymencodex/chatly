@@ -46,6 +46,31 @@ it('serves the landing page, auth pages, manifest, version and download links', 
   expect(appPage.text).toContain('AND.downloadUpdate');
   expect(appPage.text).toContain('DESK?.installUpdate');
   expect(appPage.text).toContain('showLegacyUpdate');
+  // المساعد الذكي: مرفقات ومكالمة صوتية، ولا توجد ملاحظة إرسال الرسائل إلى Google
+  expect(appPage.text).toContain("'/chat/bot/upload?");
+  expect(appPage.text).toContain('SpeechRecognition');
+  expect(appPage.text).not.toContain('تُرسل إلى Google');
+  // حزمة 1.6.x: مساعد داخل الدردشة، قصص، ثيمات، ألوان، حسابات محفوظة، صندوق مفاتيح، حذف دردشة
+  expect(appPage.text).toContain('id="botPane"');
+  expect(appPage.text).toContain('function openBot(');
+  expect(appPage.text).toContain('function botSettingsSheet(');
+  expect(appPage.text).toContain('function openViewer(');
+  expect(appPage.text).toContain('function storyGroups(');
+  expect(appPage.text).toContain("el('div','accentGrid'");
+  expect(appPage.text).toContain("'/chat/keybox'");
+  expect(appPage.text).toContain("'/chat/clear'");
+  expect(appPage.text).toContain("'/auth/password/verify'");
+  expect(appPage.text).toContain('keyboxPrompt');
+  expect(appPage.text).toContain('savedAccounts');
+  expect(appPage.text).toContain('signInAs');
+  expect(appPage.text).toContain('deleteChatSheet');
+  expect(appPage.text).toContain('function changePassword(');
+  expect(appPage.text).toContain('thCard');
+  expect(appPage.text).not.toContain('id="smart"');
+  expect(appPage.text).not.toContain('loadSmart');
+  expect(appPage.text).not.toContain('function apps(');
+  expect(appPage.text).not.toContain("go('bot')");
+  expect(appPage.text).not.toContain("view==='bot'");
 
   const sw = await http.get('/sw.js').expect(200);
   expect(sw.headers['content-type']).toContain('javascript');

@@ -254,7 +254,20 @@ export class AuthController {
     await this.db.query('UPDATE users SET password_hash = $1 WHERE id = $2', [await argon2.hash(password), u.id]);
     await this.db.query('DELETE FROM sessions WHERE user_id = $1 AND token_hash <> $2', [u.id, u.sid]);
     await this.db.query('DELETE FROM reset_codes WHERE user_id = $1', [u.id]);
+    // الصندوق القديم مغلّف بكلمة المرور السابقة؛ العميل يعيد تغليفه بالجديدة بعد هذا الطلب
+    await this.db.query('DELETE FROM key_boxes WHERE user_id = $1', [u.id]);
     return { message: 'تم تغيير كلمة المرور' };
+  }
+
+  // تأكيد كلمة المرور الحالية قبل تغليف صندوق مفاتيح الحساب (لا يُنشئ جلسة جديدة)
+  @Post('password/verify')
+  @HttpCode(200)
+  async verifyPassword(@Req() req: Request, @Body() body: any) {
+    const u = await this.user(req);
+    this.limit('pvf:' + u.id, 30);
+    const ok = await argon2.verify(u.password_hash, String(body?.password ?? ''));
+    if (!ok) fail(400, 'كلمة المرور غير صحيحة');
+    return { ok: true };
   }
 
   @Post('password/forgot')
@@ -292,6 +305,8 @@ export class AuthController {
     await this.db.query('UPDATE users SET password_hash = $1 WHERE id = $2', [await argon2.hash(password), r.id]);
     await this.db.query('DELETE FROM sessions WHERE user_id = $1', [r.id]);
     await this.db.query('DELETE FROM reset_codes WHERE user_id = $1', [r.id]);
+    // كلمة المرور القديمة كانت تفتح صندوق المفاتيح؛ بعد الاستعادة يُنشأ صندوق جديد
+    await this.db.query('DELETE FROM key_boxes WHERE user_id = $1', [r.id]);
     return { message: 'تم تعيين كلمة مرور جديدة، سجل الدخول' };
   }
 
