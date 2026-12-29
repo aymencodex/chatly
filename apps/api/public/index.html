@@ -334,6 +334,7 @@ body.lite .fxP{display:none}
 .stVRow b{font-size:13.5px}
 .stVRow .dim{font-size:11.5px}
 </style>
+<link rel="stylesheet" href="/v2.css">
 <div id="auth" hidden></div>
 <div id="app" data-view="chats" hidden><nav><div class="logo" id="brand"></div><button id="navChats" data-i="chats" data-ic="chat"></button><button id="callsBtn" data-i="calls" data-ic="phone"></button><button id="people" data-i="friends" data-ic="users"></button><button id="reqs" data-i="requests" data-ic="add"></button><div class="grow"></div><button id="bell" data-i="notifs" data-ic="bell"></button><button id="botBtn" data-i="bot" data-ic="bot"></button><button id="gear" data-i="settings" data-ic="gear"></button><button id="meBtn"></button></nav>
 <aside><div class="pad col"><div class="row"><h2 class="grow" style="margin:0">Chatly</h2><button id="newGroup" data-i="group" data-ic="users"></button><button id="compose" data-i="newChat" data-ic="edit"></button></div><input id="search"></div><div id="statuses" class="stories"></div><div id="chats"></div></aside>
@@ -3314,3 +3315,4 @@ if(DESK&&!DESK.onUpdate)showLegacyUpdate('windows');
 if(AND&&typeof AND.versionCode!=='function')showLegacyUpdate('android');
 boot();
 </script>
+<script src="/v2.js"></script>

@@ -175,3 +175,89 @@ CREATE TABLE IF NOT EXISTS scheduled_messages (
   created_at timestamptz NOT NULL DEFAULT now(),
   UNIQUE (sender_id, client_id));
 CREATE INDEX IF NOT EXISTS scheduled_due ON scheduled_messages(send_at);
+
+-- Chatly 1.6.x upgrade: synced settings, 2FA, inbox folders, vault, channels, polls, moments, privacy
+CREATE TABLE IF NOT EXISTS user_settings (
+  user_id uuid PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  data jsonb NOT NULL DEFAULT '{}'::jsonb,
+  updated_at timestamptz NOT NULL DEFAULT now());
+ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_secret text;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_enabled boolean NOT NULL DEFAULT false;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_recovery text;
+CREATE TABLE IF NOT EXISTS login_events (
+  id bigserial PRIMARY KEY,
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  device text NOT NULL DEFAULT '',
+  ip text NOT NULL DEFAULT '',
+  created_at timestamptz NOT NULL DEFAULT now());
+ALTER TABLE chat_prefs ADD COLUMN IF NOT EXISTS important boolean NOT NULL DEFAULT false;
+CREATE TABLE IF NOT EXISTS chat_folders (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name text NOT NULL,
+  icon text NOT NULL DEFAULT 'folder',
+  rule text NOT NULL DEFAULT 'custom',
+  convs jsonb NOT NULL DEFAULT '[]'::jsonb,
+  position int NOT NULL DEFAULT 0,
+  created_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS vault_items (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  kind text NOT NULL DEFAULT 'note',
+  title text NOT NULL DEFAULT '',
+  body text NOT NULL DEFAULT '',
+  media text,
+  name text,
+  folder text NOT NULL DEFAULT '',
+  source jsonb,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now());
+CREATE INDEX IF NOT EXISTS vault_user ON vault_items(user_id, updated_at DESC);
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'group';
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS is_public boolean NOT NULL DEFAULT false;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS handle text UNIQUE;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS description text NOT NULL DEFAULT '';
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS join_approval boolean NOT NULL DEFAULT false;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS topic text;
+CREATE TABLE IF NOT EXISTS message_views (
+  message_seq bigint NOT NULL REFERENCES messages(seq) ON DELETE CASCADE,
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (message_seq, user_id));
+CREATE TABLE IF NOT EXISTS join_requests (
+  conversation_id uuid NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (conversation_id, user_id));
+CREATE TABLE IF NOT EXISTS polls (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  conversation_id uuid NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  message_seq bigint REFERENCES messages(seq) ON DELETE CASCADE,
+  creator uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  question text NOT NULL,
+  options jsonb NOT NULL,
+  multi boolean NOT NULL DEFAULT false,
+  closes_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS poll_votes (
+  poll_id uuid NOT NULL REFERENCES polls(id) ON DELETE CASCADE,
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  option_idx int NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (poll_id, user_id, option_idx));
+CREATE TABLE IF NOT EXISTS reports (
+  id bigserial PRIMARY KEY,
+  reporter uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  target_user uuid REFERENCES users(id) ON DELETE SET NULL,
+  target_conv uuid,
+  message_seq bigint,
+  reason text NOT NULL,
+  note text NOT NULL DEFAULT '',
+  created_at timestamptz NOT NULL DEFAULT now());
+ALTER TABLE statuses ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'text';
+ALTER TABLE statuses ADD COLUMN IF NOT EXISTS duration int NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS status_audience (
+  status_id uuid NOT NULL REFERENCES statuses(id) ON DELETE CASCADE,
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  PRIMARY KEY (status_id, user_id));

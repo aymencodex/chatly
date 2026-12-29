@@ -1,6 +1,6 @@
 // Chatly Service Worker: PWA offline shell + Web Push (يعمل على آيفون PWA وأندرويد وكروم)
 const CACHE = 'chatly-v1.6.0';
-const SHELL = ['/app', '/e2e.js', '/logo.png', '/icon-192.png', '/manifest.webmanifest'];
+const SHELL = ['/app', '/e2e.js', '/v2.css', '/v2.js', '/logo.png', '/icon-192.png', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -25,7 +25,7 @@ self.addEventListener('fetch', (event) => {
   if (/^\/(auth|chat|media)\//.test(url.pathname) || url.pathname === '/health') return;
 
   // الصفحة الرئيسية: الشبكة أولاً ثم النسخة المخزنة عند انقطاع الإنترنت
-  if (req.mode === 'navigate' || url.pathname === '/app' || url.pathname.startsWith('/join/')) {
+  if (req.mode === 'navigate' || url.pathname === '/app' || url.pathname.startsWith('/join/') || url.pathname.startsWith('/id/')) {
     event.respondWith(
       fetch(req).then((res) => {
         if (res.ok) caches.open(CACHE).then((c) => c.put('/app', res.clone())).catch(() => {});

@@ -2,6 +2,7 @@ import { Body, Controller, Get, HttpCode, HttpException, Inject, Post, Req, Res 
 import * as argon2 from 'argon2';
 import { createHash, randomBytes, randomInt } from 'crypto';
 import type { Request, Response } from 'express';
+import { hashCode, verifyTotp } from './twofa';
 
 export const DB = 'DB';
 export interface Db {
@@ -138,11 +139,30 @@ export class AuthController {
     if (!u || !match || !u.verified_at) console.warn('failed login from', req.ip);
     if (!u || !match || !u.verified_at)
       fail(401, 'بيانات الدخول غير صحيحة أو الحساب غير مفعل');
+    // التحقق بخطوتين (TOTP) عند تفعيله: بدون رمز نطلب الرمز أولاً
+    if (u.totp_enabled) {
+      const code = String((body as any)?.code ?? '').trim();
+      if (!code) return { twofa: true };
+      this.limit('2fa:' + u.id, 10);
+      let ok = verifyTotp(u.totp_secret, code);
+      if (!ok) {
+        let list: string[] = [];
+        try { list = JSON.parse(u.totp_recovery || '[]'); } catch { list = []; }
+        const h = hashCode(code);
+        if (Array.isArray(list) && list.includes(h)) {
+          ok = true;
+          await this.db.query('UPDATE users SET totp_recovery = $1 WHERE id = $2', [JSON.stringify(list.filter((x) => x !== h)), u.id]);
+        }
+      }
+      if (!ok) fail(401, 'رمز التحقق الثنائي غير صحيح');
+    }
     const sid = randomBytes(32).toString('hex');
     await this.db.query(
       `INSERT INTO sessions(token_hash, user_id, expires_at, device) VALUES($1, $2, now() + interval '30 days', $3)`,
       [sha(sid), u.id, String(req.headers['user-agent'] ?? '').slice(0, 200)],
     );
+    await this.db.query('INSERT INTO login_events(user_id, device, ip) VALUES($1, $2, $3)',
+      [u.id, String(req.headers['user-agent'] ?? '').slice(0, 200), String(req.ip ?? '').slice(0, 64)]);
     // الحسابات المحفوظة على هذا الجهاز تبقى، بحد أقصى 5
     const others = (await this.list(req)).filter((x) => x.id !== u.id).slice(0, 4);
     res.cookie('sid', sid, cookie());
@@ -314,7 +334,7 @@ export class AuthController {
   async sessions(@Req() req: Request) {
     const u = await this.user(req);
     const { rows } = await this.db.query(
-      'SELECT device, created_at, token_hash = $2 AS current FROM sessions WHERE user_id = $1 AND expires_at > now()',
+      'SELECT token_hash AS id, device, created_at AS at, token_hash = $2 AS current FROM sessions WHERE user_id = $1 AND expires_at > now() ORDER BY created_at DESC',
       [u.id, u.sid],
     );
     return rows;

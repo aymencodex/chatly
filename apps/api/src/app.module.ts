@@ -5,6 +5,7 @@ import { existsSync, readFileSync, statSync } from 'fs';
 import { join } from 'path';
 import { AuthController, Db, DB } from './auth';
 import { ChatController, Hub } from './chat';
+import { ExtrasController, AuthExtrasController, IdController } from './extras';
 import { MediaController } from './media';
 import { PushService } from './push';
 
@@ -251,10 +252,24 @@ export class AppController {
   landingJs(@Res() res: Response) {
     res.sendFile(file('landing.js'));
   }
+
+  // الإصدار الثاني من الواجهة (Liquid Glass Premium): يُحمَّل بعد السكربت الأساسي
+  @Get('v2.css')
+  v2css(@Res() res: Response) {
+    res.set('Cache-Control', 'no-cache');
+    res.type('text/css').sendFile(file('v2.css'));
+  }
+
+  @Get('v2.js')
+  v2js(@Res() res: Response) {
+    if (!existsSync(file('v2.js'))) return res.status(404).end();
+    res.set('Cache-Control', 'no-cache');
+    res.type('application/javascript').sendFile(file('v2.js'));
+  }
 }
 
 export class AppModule {
   static with(db: Db): DynamicModule {
-    return { module: AppModule, controllers: [AppController, AuthController, ChatController, MediaController], providers: [AuthController, Hub, PushService, { provide: DB, useValue: db }] };
+    return { module: AppModule, controllers: [AppController, AuthController, ChatController, MediaController, ExtrasController, AuthExtrasController, IdController], providers: [AuthController, Hub, PushService, { provide: DB, useValue: db }] };
   }
 }

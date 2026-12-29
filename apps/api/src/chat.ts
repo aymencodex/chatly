@@ -8,6 +8,8 @@ import { AuthController, dateStr, Db, DB } from './auth';
 import { normalizeUrl, scanLink } from './links';
 import { removeFile, saveMedia } from './media';
 import { PushService } from './push';
+import { loadSettings, notifyPolicy } from './settings';
+import { attachPolls } from './polls';
 
 @Injectable()
 export class Hub {
@@ -76,6 +78,7 @@ const KEY = /^B[A-Za-z0-9+/]{86}=$/;
 
 const THEMES = ['', 'ocean', 'sunset', 'forest', 'rose', 'violet', 'midnight', 'sand'];
 const STATUS_BG = ['a', 'b', 'c', 'd', 'e', 'f'];
+const AUD_STATUS = ['friends', 'close', 'selected'];
 const FEATURE_KINDS = ['poll', 'event', 'list'];
 const SCHED_KINDS = ['poll', 'event', 'list'];
 const FIXED_OCCASIONS = [
@@ -186,10 +189,22 @@ export class ChatController implements OnModuleInit, OnModuleDestroy {
        FROM friendships f JOIN users u ON u.id = CASE WHEN f.a = $1 THEN f.b ELSE f.a END WHERE f.a = $1 OR f.b = $1
        UNION ALL SELECT u.id, u.username, u.display_name, NULL, NULL, 'blocked' FROM blocks k JOIN users u ON u.id = k.b WHERE k.a = $1`,
       [me.id]);
-    return Promise.all(rows.map(async ({ id, ...r }) => ({
-      ...r, birthday: r.state === 'friend' ? dateStr(r.birthday) : null,
-      online: r.state === 'friend' && (await this.hub.online(id)),
-    })));
+    const friendIds = rows.filter((r) => r.state === 'friend').map((r) => r.id as string);
+    const priv = new Map<string, { online: boolean; lastSeen: string }>();
+    if (friendIds.length) {
+      const ph = friendIds.map((_, i) => '$' + (i + 1)).join(',');
+      const ss = await this.db.query(`SELECT user_id, data FROM user_settings WHERE user_id IN (${ph})`, friendIds);
+      for (const s of ss.rows) {
+        const d = s.data && typeof s.data === 'object' ? s.data : {};
+        const p = d.privacy || {};
+        priv.set(s.user_id, { online: p.online !== false, lastSeen: typeof p.lastSeen === 'string' ? p.lastSeen : 'everyone' });
+      }
+    }
+    return Promise.all(rows.map(async ({ id, ...r }) => {
+      const pv = priv.get(id);
+      const show = r.state === 'friend' && (!pv || (pv.online !== false && pv.lastSeen !== 'nobody'));
+      return { ...r, birthday: r.state === 'friend' ? dateStr(r.birthday) : null, online: show ? await this.hub.online(id) : false };
+    }));
   }
 
   // إشارات المكالمة فقط؛ الصوت والصورة ينتقلان مباشرة بين الجهازين
@@ -791,6 +806,8 @@ export class ChatController implements OnModuleInit, OnModuleDestroy {
       return {};
     }
     const { me, other, key } = await this.pair(req, body?.with);
+    // من أخفى إشعارات القراءة لا يرسل إيصالات قراءة
+    if (!(await loadSettings(this.db, me.id)).privacy.readReceipts) return {};
     const { rows } = await this.db.query(
       `UPDATE messages SET read_at = now() WHERE read_at IS NULL AND sender_id = $2
        AND conversation_id = (SELECT id FROM conversations WHERE pair = $1) RETURNING 1`, [key, other.id]);
@@ -945,11 +962,16 @@ export class ChatController implements OnModuleInit, OnModuleDestroy {
   private async group(req: Request, id: unknown) {
     const me = await this.auth.user(req);
     const { rows } = await this.db.query(
-      `SELECT c.id, c.invite_token AS invite, c.avatar, c.ttl_seconds AS ttl, m.admin FROM conversations c JOIN conversation_members m ON m.conversation_id = c.id
+      `SELECT c.id, c.title, c.kind, c.is_public, c.handle, c.description, c.join_approval, c.invite_token AS invite, c.avatar, c.ttl_seconds AS ttl, m.admin
+       FROM conversations c JOIN conversation_members m ON m.conversation_id = c.id
        WHERE c.id::text = $1 AND m.user_id = $2 AND c.title IS NOT NULL`, [String(id), me.id]);
     if (!rows[0]) fail(404, 'المجموعة غير موجودة');
     const r = rows[0];
-    return { me, id: r.id as string, admin: r.admin as boolean, invite: r.invite as string | null, avatar: r.avatar as string | null, ttl: Number(r.ttl) || 0 };
+    return {
+      me, id: r.id as string, admin: r.admin as boolean, invite: r.invite as string | null, avatar: r.avatar as string | null, ttl: Number(r.ttl) || 0,
+      title: r.title as string, kind: (r.kind || 'group') as string, isPublic: !!r.is_public, handle: (r.handle ?? null) as string | null,
+      description: (r.description || '') as string, approval: !!r.join_approval,
+    };
   }
 
   private async members(id: string) {
@@ -976,6 +998,7 @@ export class ChatController implements OnModuleInit, OnModuleDestroy {
     const me = await this.auth.user(req);
     const { rows } = await this.db.query(
       `SELECT c.id, c.title AS name, c.avatar IS NOT NULL AS avatar, x.body, x.kind, x.created_at AS at,
+        c.kind AS "convKind", c.is_public AS "isPublic", c.handle, c.description,
         (SELECT count(*)::int FROM messages n WHERE n.conversation_id = c.id AND n.seq > a.read_seq AND n.sender_id <> $1
            AND (n.expires_at IS NULL OR n.expires_at > now())
            AND (p.cleared_at IS NULL OR n.created_at > p.cleared_at)) AS unread
@@ -1013,6 +1036,7 @@ export class ChatController implements OnModuleInit, OnModuleDestroy {
     const g = await this.group(req, gid);
     return {
       admin: g.admin, ttl: g.ttl, avatar: !!g.avatar, invite: g.admin ? g.invite : null,
+      title: g.title, kind: g.kind, isPublic: g.isPublic, handle: g.handle, description: g.description, approval: g.approval,
       members: (await this.members(g.id)).map(({ id: _, ...m }) => m),
     };
   }
@@ -1075,9 +1099,25 @@ export class ChatController implements OnModuleInit, OnModuleDestroy {
   @HttpCode(200)
   async join(@Req() req: Request, @Body() b: any) {
     const me = await this.auth.user(req);
-    const { rows } = await this.db.query("SELECT id, title FROM conversations WHERE invite_token = $1 AND title IS NOT NULL", [String(b?.token ?? '')]);
+    const { rows } = await this.db.query("SELECT id, title, join_approval FROM conversations WHERE invite_token = $1 AND title IS NOT NULL", [String(b?.token ?? '')]);
     const g = rows[0];
     if (!g) fail(404, 'رابط الدعوة غير صالح');
+    if (g.join_approval) {
+      const mem = await this.db.query('SELECT 1 FROM conversation_members WHERE conversation_id = $1 AND user_id = $2', [g.id, me.id]);
+      if (!mem.rows[0]) {
+        const ins = await this.db.query(
+          'INSERT INTO join_requests(conversation_id, user_id) VALUES($1, $2) ON CONFLICT DO NOTHING RETURNING 1', [g.id, me.id]);
+        if (ins.rows[0]) {
+          const admins = await this.db.query('SELECT user_id FROM conversation_members WHERE conversation_id = $1 AND admin AND user_id <> $2', [g.id, me.id]);
+          for (const a of admins.rows) {
+            await this.note(a.user_id, me.id, 'request');
+            await this.hub.push([a.user_id], { type: 'join', id: g.id, title: g.title, username: me.username, requested: true });
+          }
+        }
+        await this.hub.push([me.id], { type: 'join', pending: true, id: g.id, title: g.title });
+        return { pending: true, id: g.id, title: g.title };
+      }
+    }
     const added = await this.db.query(
       'INSERT INTO conversation_members(conversation_id, user_id) VALUES($1, $2) ON CONFLICT DO NOTHING RETURNING 1', [g.id, me.id]);
     const admins = await this.db.query('SELECT user_id FROM conversation_members WHERE conversation_id = $1 AND admin AND user_id <> $2', [g.id, me.id]);
@@ -1090,8 +1130,12 @@ export class ChatController implements OnModuleInit, OnModuleDestroy {
   @Get('prefs')
   async getPrefs(@Req() req: Request) {
     const me = await this.auth.user(req);
-    const { rows } = await this.db.query('SELECT conv, muted, pinned, archived, theme FROM chat_prefs WHERE user_id = $1', [me.id]);
-    return rows;
+    const { rows } = await this.db.query('SELECT conv, muted, pinned, archived, theme, important FROM chat_prefs WHERE user_id = $1', [me.id]);
+    // important يُرسل فقط عندما يكون مفعّلاً (توافق مع شكل الاستجابة القديم)
+    return rows.map((r) => ({
+      conv: r.conv, muted: r.muted, pinned: r.pinned, archived: r.archived, theme: r.theme,
+      ...(r.important ? { important: true } : {}),
+    }));
   }
 
   @Post('prefs')
@@ -1100,20 +1144,20 @@ export class ChatController implements OnModuleInit, OnModuleDestroy {
     const me = await this.auth.user(req);
     const conv = String(b?.conv ?? '').slice(0, 80);
     if (!conv) fail(400, 'طلب غير صالح');
-    const cur = (await this.db.query('SELECT * FROM chat_prefs WHERE user_id = $1 AND conv = $2', [me.id, conv])).rows[0] || { muted: false, pinned: false, archived: false, theme: '' };
+    const cur = (await this.db.query('SELECT * FROM chat_prefs WHERE user_id = $1 AND conv = $2', [me.id, conv])).rows[0] || { muted: false, pinned: false, archived: false, important: false, theme: '' };
     const pick = (k: string) => (typeof b?.[k] === 'boolean' ? b[k] : cur[k]);
     let theme = cur.theme || '';
     if (b?.theme !== undefined) {
       if (typeof b.theme !== 'string' || !THEMES.includes(b.theme)) fail(400, 'طلب غير صالح');
       theme = b.theme;
     }
-    const row = { muted: pick('muted'), pinned: pick('pinned'), archived: pick('archived'), theme };
+    const row = { muted: pick('muted'), pinned: pick('pinned'), archived: pick('archived'), important: pick('important'), theme };
     await this.db.query(
-      `INSERT INTO chat_prefs(user_id, conv, muted, pinned, archived, theme) VALUES($1, $2, $3, $4, $5, $6)
-       ON CONFLICT (user_id, conv) DO UPDATE SET muted = $3, pinned = $4, archived = $5, theme = $6, updated_at = now()`,
-      [me.id, conv, row.muted, row.pinned, row.archived, row.theme]);
+      `INSERT INTO chat_prefs(user_id, conv, muted, pinned, archived, theme, important) VALUES($1, $2, $3, $4, $5, $6, $7)
+       ON CONFLICT (user_id, conv) DO UPDATE SET muted = $3, pinned = $4, archived = $5, theme = $6, important = $7, updated_at = now()`,
+      [me.id, conv, row.muted, row.pinned, row.archived, row.theme, row.important]);
     await this.hub.push([me.id], { type: 'prefs' });
-    return { conv, ...row };
+    return { conv, muted: row.muted, pinned: row.pinned, archived: row.archived, theme: row.theme, ...(row.important ? { important: true } : {}) };
   }
 
   // ---------- الرسائل المحفوظة (Saved Messages) ----------
@@ -1257,15 +1301,18 @@ export class ChatController implements OnModuleInit, OnModuleDestroy {
     }
     const cleared = await this.clearedAt(me.id, label);
     const { rows } = await this.db.query(
-      `SELECT m.seq::int, m.client_id AS "clientId", u.username AS sender, m.body, m.media, m.kind, m.name,
+      `SELECT m.seq::int, m.client_id AS "clientId", u.username AS sender, m.body, m.media, m.kind, m.name, m.topic,
          m.opened_at IS NOT NULL AS opened, m.created_at AS at, m.read_at IS NOT NULL AS read,
-         m.reply_to::int AS "replyTo", m.edited_at AS "editedAt", m.pinned_at IS NOT NULL AS pinned, m.silent
+         m.reply_to::int AS "replyTo", m.edited_at AS "editedAt", m.pinned_at IS NOT NULL AS pinned, m.silent,
+         (SELECT count(*)::int FROM message_views v WHERE v.message_seq = m.seq) AS views
        FROM messages m JOIN conversations c ON c.id = m.conversation_id JOIN users u ON u.id = m.sender_id
        WHERE c.pair = $1 AND (m.expires_at IS NULL OR m.expires_at > now())
          AND ($2::timestamptz IS NULL OR m.created_at > $2) ORDER BY m.seq DESC LIMIT 50`,
       [key, cleared],
     );
-    return (await this.decorate(rows)).reverse();
+    const out = (await this.decorate(rows)).reverse();
+    await attachPolls(this.db, me.id, out);
+    return out;
   }
 
   @Post('send')
@@ -1291,6 +1338,8 @@ export class ChatController implements OnModuleInit, OnModuleDestroy {
     const me = g ? g.me : p ? p.me : await this.auth.user(req);
     this.auth.limit((kind ? 'upload:' : 'msg:') + me.id, kind ? 100 : 600);
     if (g && kind === 'once') fail(400, 'طلب غير صالح');
+    // القنوات: المشرف فقط ينشر
+    if (g && g.kind === 'channel' && !g.admin) fail(403, 'للمشرف فقط');
     if (featureKind && !g) fail(400, 'طلب غير صالح');
     if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(b.clientId)) fail(400, 'clientId غير صالح');
 
@@ -1319,12 +1368,14 @@ export class ChatController implements OnModuleInit, OnModuleDestroy {
     const media = up?.id ?? null;
     const expires = ttl > 0 ? new Date(Date.now() + ttl * 1000) : null;
     const storedKind = featureKind ?? (sticker ? 'sticker' : kind ?? null);
+    // مواضيع المجموعات (Topics): تُحفظ فقط في المجموعات وليس القنوات
+    const topic = g && g.kind !== 'channel' && typeof b?.topic === 'string' && b.topic.trim() ? b.topic.trim().slice(0, 40) : null;
     // نفس clientId لا يُنشئ رسالة ثانية عند إعادة الإرسال
     const added = await this.db.query(
-      `INSERT INTO messages(conversation_id, sender_id, client_id, body, media, kind, name, reply_to, expires_at, silent)
-       VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      `INSERT INTO messages(conversation_id, sender_id, client_id, body, media, kind, name, reply_to, expires_at, silent, topic)
+       VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
        ON CONFLICT (sender_id, client_id) DO NOTHING RETURNING seq::int`,
-      [conv, me.id, b.clientId, body, media, storedKind, up?.name ?? null, replySeq, expires, silent && !sticker && !kind]);
+      [conv, me.id, b.clientId, body, media, storedKind, up?.name ?? null, replySeq, expires, silent && !sticker && !kind, topic]);
     if (!added.rows[0]) await removeFile(this.db, media);
     if (added.rows[0]) {
       let reply: any = null;
@@ -1338,6 +1389,7 @@ export class ChatController implements OnModuleInit, OnModuleDestroy {
         seq: added.rows[0].seq, clientId: b.clientId, sender: me.username, to: p?.other.username, group: g?.id,
         body, media, kind: storedKind, name: up?.name, at: new Date(), reply, replyTo: replySeq, reactions: [],
         silent: silent && !sticker && !kind, saved: saved || undefined, ...(featureKind ? { votes: [], items: [] } : {}),
+        ...(topic ? { topic } : {}),
       };
       await this.hub.push(ids, msg);
       void this.notifyMessage(ids.filter((id) => id !== me.id), msg, me, g, up?.name);
@@ -1347,15 +1399,22 @@ export class ChatController implements OnModuleInit, OnModuleDestroy {
 
   private async notifyMessage(userIds: string[], msg: any, me: any, g: any, name?: string) {
     if (!userIds.length || msg.silent) return;
-    const preview = msg.kind === 'image' ? '📷 صورة' : msg.kind === 'voice' ? '🎤 رسالة صوتية'
+    const raw = String(msg.body || '');
+    const preview = msg.kind === 'image' ? '📷 صورة' : msg.kind === 'video' ? '🎬 فيديو' : msg.kind === 'voice' ? '🎤 رسالة صوتية'
       : msg.kind === 'file' ? '📎 ' + (name || 'ملف') : msg.kind === 'once' ? '👁️ صورة لمرة واحدة'
-        : msg.kind === 'poll' ? '📊 استطلاع رأي' : msg.kind === 'event' ? '📅 حدث' : msg.kind === 'list' ? '📋 قائمة مشتركة'
-        : (msg.body || '').startsWith('e2e') ? '🔒 رسالة جديدة' : String(msg.body || '').slice(0, 120);
+        : msg.kind === 'poll' ? '📊 استطلاع رأي' : msg.kind === 'poll2' ? '📊 استطلاع رأي: ' + raw.slice(0, 90)
+        : msg.kind === 'event' ? '📅 حدث' : msg.kind === 'list' ? '📋 قائمة مشتركة'
+        // في وضع التشفير الكامل لا يُكشف النص في الإشعار (رسالة عامة قابلة للقراءة دائماً)
+        : raw.startsWith('e2e') ? 'رسالة جديدة' : raw.slice(0, 120);
     const sender = me.display_name || me.username;
+    const kindCtx: 'direct' | 'group' | 'channel' = g ? (g.kind === 'channel' ? 'channel' : 'group') : 'direct';
     for (const uid of userIds) {
       if (await this.hub.online(uid)) continue;
+      const conv = g ? 'g:' + g.id : me.username;
+      const pol = await notifyPolicy(this.db, uid, { kind: kindCtx, conv }).catch(() => ({ allowed: true, preview: true }));
+      if (!pol.allowed) continue;
       await this.pushSvc.send(uid, {
-        type: 'message', title: g ? sender + ' · ' + (g.title || 'Chatly') : sender, body: preview,
+        type: 'message', title: g ? sender + ' · ' + (g.title || 'Chatly') : sender, body: pol.preview ? preview : 'رسالة جديدة',
         tag: g ? 'g:' + g.id : me.username, url: '/app', from: me.username, group: g?.id,
       }).catch(() => {});
     }
@@ -1384,19 +1443,24 @@ export class ChatController implements OnModuleInit, OnModuleDestroy {
     const me = await this.auth.user(req);
     await this.cleanupStatuses();
     const { rows } = await this.db.query(
-      `SELECT s.id::text, s.user_id AS uid, s.text, s.bg, s.media IS NOT NULL AS media, s.audience,
+      `SELECT s.id::text, s.user_id AS uid, s.text, s.bg, s.media IS NOT NULL AS media, s.audience, s.kind, s.duration,
               s.created_at AS at, s.expires_at AS "expiresAt", u.username, u.display_name AS name, (u.avatar IS NOT NULL) AS avatar,
               EXISTS(SELECT 1 FROM status_views v WHERE v.status_id = s.id AND v.user_id = $1) AS seen
        FROM statuses s JOIN users u ON u.id = s.user_id
        WHERE s.expires_at > now() AND (
          s.user_id = $1 OR (
-           (s.user_id IN (SELECT CASE WHEN f.a = $1 THEN f.b ELSE f.a END FROM friendships f WHERE f.accepted AND (f.a = $1 OR f.b = $1))
-            AND (s.audience = 'friends' OR s.user_id IN (SELECT user_id FROM close_friends WHERE friend_id = $1)))
+           (s.user_id IN (SELECT CASE WHEN f.a = $1 THEN f.b ELSE f.a END FROM friendships f WHERE f.accepted AND (f.a = $1 OR f.b = $1)))
+           AND (
+             s.audience = 'friends'
+             OR (s.audience = 'close' AND s.user_id IN (SELECT user_id FROM close_friends WHERE friend_id = $1))
+             OR (s.audience = 'selected' AND EXISTS (SELECT 1 FROM status_audience sa WHERE sa.status_id = s.id AND sa.user_id = $1))
+           )
            AND NOT EXISTS (SELECT 1 FROM blocks k WHERE (k.a = $1 AND k.b = s.user_id) OR (k.b = $1 AND k.a = s.user_id))
          )
        ) ORDER BY s.created_at`, [me.id]);
     const mine = rows.filter((r) => r.uid === me.id).map((r) => ({
-      id: r.id, text: r.text, bg: r.bg, media: !!r.media, audience: r.audience, at: r.at, expiresAt: r.expiresAt, viewers: [] as string[],
+      id: r.id, text: r.text, bg: r.bg, media: !!r.media, audience: r.audience, kind: r.kind || 'text', duration: r.duration || 0,
+      at: r.at, expiresAt: r.expiresAt, viewers: [] as string[],
     }));
     const ids = mine.map((m) => m.id);
     if (ids.length) {
@@ -1411,7 +1475,10 @@ export class ChatController implements OnModuleInit, OnModuleDestroy {
       if (r.uid === me.id) continue;
       let f = map.get(r.username);
       if (!f) map.set(r.username, (f = { username: r.username, name: r.name || r.username, avatar: !!r.avatar, statuses: [], unseen: 0 }));
-      f.statuses.push({ id: r.id, text: r.text, bg: r.bg, media: !!r.media, at: r.at, expiresAt: r.expiresAt, seen: !!r.seen });
+      f.statuses.push({
+        id: r.id, text: r.text, bg: r.bg, media: !!r.media, kind: r.kind || 'text', duration: r.duration || 0,
+        audience: r.audience, at: r.at, expiresAt: r.expiresAt, seen: !!r.seen,
+      });
       if (!r.seen) f.unseen++;
     }
     return { mine, friends: [...map.values()] };
@@ -1419,10 +1486,10 @@ export class ChatController implements OnModuleInit, OnModuleDestroy {
 
   @Post('status/upload')
   @HttpCode(200)
-  async statusUpload(@Req() req: Request) {
+  async statusUpload(@Req() req: Request, @Query('kind') kind?: string) {
     const me = await this.auth.user(req);
     this.auth.limit('stimg:' + me.id, 30);
-    const up = await saveMedia(this.db, me.id, req, 'image');
+    const up = await saveMedia(this.db, me.id, req, kind === 'video' ? 'video' : 'image');
     return { id: up.id };
   }
 
@@ -1434,7 +1501,7 @@ export class ChatController implements OnModuleInit, OnModuleDestroy {
     await this.cleanupStatuses();
     const text = String(b?.text ?? '').trim().slice(0, 300);
     const bg = STATUS_BG.includes(b?.bg) ? b.bg : 'a';
-    const audience = b?.audience === 'close' ? 'close' : 'friends';
+    const audience = AUD_STATUS.includes(b?.audience) ? b.audience as string : 'friends';
     let media: string | null = null;
     if (b?.media) {
       const f = await this.db.query(
@@ -1443,20 +1510,43 @@ export class ChatController implements OnModuleInit, OnModuleDestroy {
       if (!f.rows[0]) fail(400, 'طلب غير صالح');
       media = String(b.media);
     }
+    // النوع: نص أو صورة أو فيديو (الفيديو يتطلب وسائط مرفوعة بـ kind=video)
+    const kind = !media ? 'text' : (b?.kind === 'video' ? 'video' : 'image');
+    const dRaw = Math.round(Number(b?.duration));
+    // المدة بالميلي ثانية؟ لا: بالثواني وتُقصّ ضمن 3..30 عند تحديدها
+    const duration = kind !== 'text' && Number.isFinite(dRaw) && dRaw > 0 ? Math.min(30, Math.max(3, dRaw)) : 0;
     if (!text && !media) fail(400, 'طلب غير صالح');
+    if (kind === 'text' && !text) fail(400, 'طلب غير صالح');
+    // جمهور محدد: قائمة أصدقاء مختارين
+    let selectedIds: string[] = [];
+    if (audience === 'selected') {
+      const only: unknown[] = Array.isArray(b?.only) ? b.only.slice(0, 200) : [];
+      for (const n of only) {
+        const u = (await this.db.query('SELECT id FROM users WHERE username = $1 AND verified_at IS NOT NULL', [String(n)])).rows[0];
+        if (!u || !(await this.friends(me.id, u.id))) fail(400, 'طلب غير صالح');
+        if (!selectedIds.includes(u.id)) selectedIds.push(u.id);
+      }
+      if (!selectedIds.length) fail(400, 'اختر صديقاً واحداً على الأقل');
+    }
     const n = await this.db.query('SELECT count(*)::int AS n FROM statuses WHERE user_id = $1 AND expires_at > now()', [me.id]);
     if (n.rows[0].n >= 20) fail(400, 'الحد الأقصى 20 حالة نشطة');
     const r = (await this.db.query(
-      `INSERT INTO statuses(user_id, text, bg, media, audience) VALUES($1, $2, $3, $4, $5) RETURNING id::text, created_at AS at, expires_at AS "expiresAt"`,
-      [me.id, text, bg, media, audience])).rows[0];
+      `INSERT INTO statuses(user_id, text, bg, media, audience, kind, duration) VALUES($1, $2, $3, $4, $5, $6, $7)
+       RETURNING id::text, created_at AS at, expires_at AS "expiresAt"`,
+      [me.id, text, bg, media, audience, kind, duration])).rows[0];
     let targets: string[] = [];
-    if (audience === 'friends') targets = await this.friendIdsOf(me.id);
+    if (audience === 'selected') {
+      for (const uid of selectedIds) {
+        await this.db.query('INSERT INTO status_audience(status_id, user_id) VALUES($1, $2) ON CONFLICT DO NOTHING', [r.id, uid]);
+      }
+      targets = selectedIds;
+    } else if (audience === 'friends') targets = await this.friendIdsOf(me.id);
     else targets = (await this.db.query(
       `SELECT cf.friend_id AS id FROM close_friends cf WHERE cf.user_id = $1
        AND EXISTS (SELECT 1 FROM friendships f WHERE f.accepted AND ((f.a = $1 AND f.b = cf.friend_id) OR (f.b = $1 AND f.a = cf.friend_id)))`,
       [me.id])).rows.map((x) => x.id as string);
     await this.hub.push([me.id, ...targets], { type: 'statuses' });
-    return { id: r.id, at: r.at, expiresAt: r.expiresAt };
+    return { id: r.id, at: r.at, expiresAt: r.expiresAt, kind, duration };
   }
 
   @Post('status/view')
@@ -1467,7 +1557,9 @@ export class ChatController implements OnModuleInit, OnModuleDestroy {
       `SELECT s.id, s.user_id FROM statuses s WHERE s.id::text = $1 AND s.expires_at > now() AND (
          s.user_id = $2 OR (
            EXISTS (SELECT 1 FROM friendships f WHERE f.accepted AND ((f.a = s.user_id AND f.b = $2) OR (f.b = s.user_id AND f.a = $2)))
-           AND (s.audience = 'friends' OR EXISTS (SELECT 1 FROM close_friends cf WHERE cf.user_id = s.user_id AND cf.friend_id = $2))
+           AND (s.audience = 'friends'
+                OR (s.audience = 'close' AND EXISTS (SELECT 1 FROM close_friends cf WHERE cf.user_id = s.user_id AND cf.friend_id = $2))
+                OR (s.audience = 'selected' AND EXISTS (SELECT 1 FROM status_audience sa WHERE sa.status_id = s.id AND sa.user_id = $2)))
            AND NOT EXISTS (SELECT 1 FROM blocks k WHERE (k.a = $2 AND k.b = s.user_id) OR (k.b = $2 AND k.a = s.user_id))
          )
        )`, [String(b?.id ?? ''), me.id]);
